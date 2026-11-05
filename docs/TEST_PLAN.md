@@ -63,3 +63,46 @@ Totals: Rust 41 tests (26 unit + 15 integration), vitest 19 tests.
 * Installer bundles (`tauri build` with NSIS/MSI) — only `--no-bundle` was built.
 * Linux/macOS builds.
 * 1 s p95 event-display latency was not measured end-to-end separately (snapshot flush interval is 500 ms).
+
+---
+
+# Round 2 — Supervisor, Claude Code, Codex, Training, Notifications (2026-11-06)
+
+## Automated
+
+| Area | Test | Result |
+|---|---|---|
+| Claude hook mapping | `adapters::claude::tests` (all hooks, masking, garbage input) | PASS |
+| Hook installer | `adapters::claude_install::tests` (merge keeps user hooks/keys, backup, idempotent, moved exe, uninstall restores original, invalid JSON untouched, missing file) | PASS |
+| Codex JSONL | `adapters::codex::tests` (recorded fixture), `agent_tests::codex_jsonl_session` (pipe session) | PASS |
+| Training JSONL | `adapters::training::tests`, `meta::tests` (ETA, no ETA without data), `agent_tests::training_jsonl_stdout_50_epochs` (TC-05, real Python), `training_failure_reported`, `training_jsonl_file_follow` | PASS |
+| Observed sessions / sub-agents | `meta::tests::subagent_tree`, `agent_tests::claude_hooks_observed_session` (TC-03 simulated, resume) | PASS |
+| Notifications | `agent_tests::notifications_*` (failure, disabled kind, cooldown, approval, no first-prompt spam, workspace conflict, stall) | PASS |
+| Supervisor | `supervisor_tests::gui_restart_keeps_sessions_running` (real process: client disconnect → session continues → reconnect → scrollback replay + live stream; hook forwarder binary; wrong token rejected; consent enforced; idle exit + runtime file cleanup), `shutdown_stops_sessions_and_single_instance` | PASS |
+| Regression | all round-1 tests | PASS |
+
+Totals: Rust 61 (37 unit + 24 integration), vitest 19. `cargo clippy --all-targets`: 0 warnings.
+
+## GUI end-to-end (release build, `scripts/e2e-cdp.mjs`) — 40/40 PASS
+
+Round-1 checks now run through the supervisor, plus: GUI ↔ supervisor connection (separate PID),
+TC-05 determinate ring with real % and 50 tracked epochs / loss chart, TC-04 Codex fixture in the
+Agents page timeline, in-app notifications for failure and completion.
+
+## Manual / scripted on the real app
+
+* **Real Claude Code 2.1.318** (`claude -p ... --settings <temp hooks file>`; user settings untouched):
+  events `session.started → waiting_input → task.started → agent.tool.started:Agent →
+  agent.subagent.started[general-purpose] → agent.subagent.stopped → agent.tool.completed →
+  task.completed → waiting_input → session.completed`; Agents page shows the sub-agent under the
+  parent. **PASS (TC-03 real)**
+* **GUI restart**: 40 s session started, GUI process killed (`taskkill`), supervisor kept running; relaunched
+  GUI reconnected, session still RUNNING, scrollback replayed, live output streamed until COMPLETED. **PASS**
+* **Close with nothing live**: GUI exits; supervisor exited by itself after ~55–60 s; runtime file removed. **PASS**
+
+## Not verified
+
+* Windows toast pop-ups were triggered through the notification plugin but not visually confirmed.
+* Hook installation into the real `~/.claude/settings.json` via the Settings button (tested on temp files only).
+* Real Codex CLI (not installed) — fixture only.
+* Tray menu items, installer bundles, Linux/macOS.

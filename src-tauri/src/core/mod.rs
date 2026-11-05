@@ -3,6 +3,8 @@
 
 pub mod event;
 pub mod event_bus;
+pub mod meta;
+pub mod notify;
 pub mod process;
 pub mod resource;
 pub mod session;
@@ -19,6 +21,7 @@ use crate::storage::StorageManager;
 use crate::workspace::WorkspaceManager;
 use event::{sources, types, AgentDockEvent, Confidence};
 use event_bus::{BusMessage, EventBus};
+use notify::{NotificationManager, NotificationSettings};
 use process::ProcessManager;
 use resource::ResourceMonitor;
 use session::{CoreSettings, SessionManager};
@@ -31,6 +34,8 @@ pub struct AppSettings {
     pub persist_output_tail: bool,
     /// Event retention in days.
     pub retention_days: i64,
+    #[serde(default)]
+    pub notifications: NotificationSettings,
 }
 
 impl Default for AppSettings {
@@ -39,6 +44,7 @@ impl Default for AppSettings {
             idle_after_secs: 10,
             persist_output_tail: false,
             retention_days: 30,
+            notifications: NotificationSettings::default(),
         }
     }
 }
@@ -47,6 +53,7 @@ impl AppSettings {
     pub fn validated(mut self) -> Self {
         self.idle_after_secs = self.idle_after_secs.clamp(2, 3600);
         self.retention_days = self.retention_days.clamp(1, 3650);
+        self.notifications = self.notifications.validated();
         self
     }
 }
@@ -58,6 +65,7 @@ pub struct AppCore {
     pub sessions: SessionManager,
     pub resources: Arc<ResourceMonitor>,
     pub workspace: WorkspaceManager,
+    pub notifier: Arc<NotificationManager>,
 }
 
 pub fn default_host_id() -> String {
@@ -107,9 +115,33 @@ impl AppCore {
                 ..CoreSettings::default()
             },
         );
+        let notifier = Arc::new(NotificationManager::new(
+            storage.clone(),
+            bus.clone(),
+            settings.notifications.clone(),
+        ));
+        sessions.set_notifier(notifier.clone());
+        // Observed sessions (e.g. Claude Code) are attached to the registered
+        // project whose folder contains their working directory.
+        let resolver_storage = storage.clone();
+        sessions.set_project_resolver(Box::new(move |cwd: &str| {
+            let norm = |p: &str| p.replace('\\', "/").trim_end_matches('/').to_lowercase();
+            let c = norm(cwd);
+            resolver_storage
+                .list_projects()
+                .ok()?
+                .into_iter()
+                .filter(|p| {
+                    let pp = norm(&p.path);
+                    c == pp || c.starts_with(&format!("{pp}/"))
+                })
+                .max_by_key(|p| p.path.len())
+                .map(|p| p.id)
+        }));
         Ok(Self {
             host_id,
             bus,
+            notifier,
             workspace: WorkspaceManager::new(storage.clone()),
             storage,
             sessions,
@@ -143,6 +175,7 @@ impl AppCore {
             c.idle_after = Duration::from_secs(s.idle_after_secs);
             c.persist_output_tail = s.persist_output_tail;
         });
+        self.notifier.set_settings(s.notifications.clone());
         Ok(s)
     }
 

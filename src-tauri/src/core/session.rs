@@ -1,12 +1,17 @@
-//! SessionManager: lifecycle of managed terminal sessions.
+//! SessionManager: lifecycle of managed and observed sessions.
 //!
-//! Each managed session owns two OS threads (PTY reader + process waiter) that
-//! are completely independent of the UI: output keeps being collected and
-//! exits keep being detected even if the webview is hidden, busy or closed.
-//! The UI only *attaches* output sinks while a terminal panel is visible.
+//! * **Managed** sessions are started by AgentDock (PTY or pipe). Each owns
+//!   reader + waiter OS threads that are independent of any UI: output keeps
+//!   being collected and exits keep being detected while no viewer is attached.
+//! * **Observed** sessions are created from external events (Claude Code hooks,
+//!   ingested JSONL). Only what those events report is shown.
+//!
+//! Every event goes through `dispatch`: SQLite (dedupe) → metadata → state
+//! engine → bus/notifications.
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, RwLock, Weak};
 use std::thread;
@@ -17,9 +22,12 @@ use serde_json::json;
 use thiserror::Error;
 
 use crate::adapters::shell::{build_spawn, ShellKind};
+use crate::adapters::{line_adapter, IngestAdapter, IngestContext};
 use crate::core::event::{now_rfc3339, sources, types, AgentDockEvent, Confidence};
 use crate::core::event_bus::{BusMessage, EventBus};
-use crate::core::process::{Killer, ProcessManager, PtyMaster};
+use crate::core::meta::{self, MetaTarget, MetricPoint, PlanInfo, SubagentInfo, TrainingInfo};
+use crate::core::notify::NotificationManager;
+use crate::core::process::{Killer, OutputMsg, ProcessManager, PtyMaster, Stream};
 use crate::core::state::{ApplyOutcome, SessionState, StateEngine, Transition};
 use crate::security::{mask_secrets, strip_ansi};
 use crate::storage::StorageManager;
@@ -28,6 +36,7 @@ use crate::storage::StorageManager;
 pub const DEFAULT_OUTPUT_BUFFER: usize = 512 * 1024;
 /// Size of the masked output tail persisted when the user enables it.
 pub const OUTPUT_TAIL_BYTES: usize = 16 * 1024;
+const MAX_PENDING_LINE: usize = 1024 * 1024;
 
 const DSR_QUERY: &[u8] = b"\x1b[6n";
 
@@ -43,7 +52,7 @@ pub enum SessionError {
     Io(String),
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Default)]
 pub struct SessionSpec {
     pub name: Option<String>,
     pub shell: ShellKind,
@@ -52,13 +61,26 @@ pub struct SessionSpec {
     pub project_id: Option<String>,
     pub cols: Option<u16>,
     pub rows: Option<u16>,
+    /// "pty" (default) or "pipe". Adapter sessions default to "pipe".
+    #[serde(default)]
+    pub io_mode: Option<String>,
+    /// Line adapter applied to stdout: codex_jsonl | training_jsonl | agentdock_jsonl.
+    #[serde(default)]
+    pub adapter: Option<String>,
+    /// JSONL file to follow while the session runs (new lines only).
+    #[serde(default)]
+    pub jsonl_file: Option<String>,
+}
+
+fn default_io_mode() -> String {
+    "pty".into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SessionSnapshot {
     pub id: String,
     pub name: String,
-    /// "managed" (AgentDock owns the process) or "observed".
+    /// "managed" (AgentDock owns the process) or "observed" (external events only).
     pub kind: String,
     pub shell: ShellKind,
     pub shell_label: String,
@@ -75,40 +97,45 @@ pub struct SessionSnapshot {
     pub started_at: Option<String>,
     pub ended_at: Option<String>,
     pub exit_code: Option<i64>,
-    /// Last non-empty output line (ANSI stripped, masked, truncated).
+    /// Last activity (output line or event summary; ANSI stripped, masked).
     pub last_activity: Option<String>,
     pub last_output_at: Option<String>,
     /// Real progress in [0,1] only when an explicit source reports it.
     pub progress: Option<f64>,
     pub error: Option<String>,
     pub output_bytes: u64,
-    /// True while this AgentDock instance manages the process.
+    /// Managed: process alive. Observed: no terminal event received yet.
     pub live: bool,
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub parent_session_id: Option<String>,
+    #[serde(default)]
+    pub subagents: Vec<SubagentInfo>,
+    #[serde(default)]
+    pub training: Option<TrainingInfo>,
+    #[serde(default)]
+    pub plan: Option<PlanInfo>,
+    #[serde(default)]
+    pub tool_calls: u64,
+    #[serde(default)]
+    pub last_event_at: Option<String>,
+    #[serde(default = "default_io_mode")]
+    pub io_mode: String,
+    #[serde(default)]
+    pub adapter: Option<String>,
+    #[serde(default)]
+    pub adapter_errors: u64,
 }
 
 pub type OutputSink = Box<dyn Fn(String) -> bool + Send + Sync>;
 
-struct OutputBuffer {
-    data: String,
-    max: usize,
+#[derive(Default)]
+struct Utf8Decoder {
     carry: Vec<u8>,
-    sinks: HashMap<u64, OutputSink>,
-    line_acc: String,
 }
 
-impl OutputBuffer {
-    fn push(&mut self, text: &str) {
-        self.data.push_str(text);
-        if self.data.len() > self.max {
-            let mut cut = self.data.len() - self.max;
-            while !self.data.is_char_boundary(cut) {
-                cut += 1;
-            }
-            self.data.drain(..cut);
-        }
-        self.sinks.retain(|_, sink| sink(text.to_string()));
-    }
-
+impl Utf8Decoder {
     /// Decode bytes incrementally, keeping incomplete UTF-8 sequences for the next chunk.
     fn decode(&mut self, bytes: &[u8]) -> String {
         self.carry.extend_from_slice(bytes);
@@ -129,6 +156,47 @@ impl OutputBuffer {
         }
     }
 
+    fn flush(&mut self) -> String {
+        String::from_utf8_lossy(&std::mem::take(&mut self.carry)).into_owned()
+    }
+}
+
+struct OutputBuffer {
+    data: String,
+    max: usize,
+    out: Utf8Decoder,
+    err: Utf8Decoder,
+    sinks: HashMap<u64, OutputSink>,
+    line_acc: String,
+    /// Pending partial line for the line adapter (PTY mode).
+    pending_line: String,
+}
+
+impl OutputBuffer {
+    fn new(max: usize) -> Self {
+        Self {
+            data: String::new(),
+            max,
+            out: Utf8Decoder::default(),
+            err: Utf8Decoder::default(),
+            sinks: HashMap::new(),
+            line_acc: String::new(),
+            pending_line: String::new(),
+        }
+    }
+
+    fn push(&mut self, text: &str) {
+        self.data.push_str(text);
+        if self.data.len() > self.max {
+            let mut cut = self.data.len() - self.max;
+            while !self.data.is_char_boundary(cut) {
+                cut += 1;
+            }
+            self.data.drain(..cut);
+        }
+        self.sinks.retain(|_, sink| sink(text.to_string()));
+    }
+
     /// Update the "recent activity" line from a chunk of output.
     fn last_line(&mut self, text: &str) -> Option<String> {
         self.line_acc.push_str(&strip_ansi(text));
@@ -146,21 +214,72 @@ impl OutputBuffer {
             .map(str::trim)
             .find(|l| !l.is_empty())?
             .to_string();
-        let masked = mask_secrets(&line);
-        Some(masked.chars().take(160).collect())
+        Some(mask_secrets(&line).chars().take(160).collect())
+    }
+
+    /// Split ANSI-stripped PTY text into complete lines for the line adapter.
+    fn take_lines(&mut self, text: &str) -> Vec<String> {
+        self.pending_line.push_str(&strip_ansi(text));
+        let mut lines = Vec::new();
+        while let Some(i) = self.pending_line.find('\n') {
+            let l: String = self.pending_line.drain(..=i).collect();
+            let l = l.trim_end_matches(['\r', '\n']);
+            if !l.trim().is_empty() {
+                lines.push(l.to_string());
+            }
+        }
+        if self.pending_line.len() > MAX_PENDING_LINE {
+            self.pending_line.clear();
+        }
+        lines
     }
 }
 
-struct LiveSession {
+#[derive(Default)]
+struct FileTail {
+    path: Option<PathBuf>,
+    offset: u64,
+    partial: String,
+}
+
+struct Entry {
     meta: Mutex<SessionSnapshot>,
     output: Mutex<OutputBuffer>,
     writer: Mutex<Option<Box<dyn Write + Send>>>,
     master: Mutex<Option<Arc<PtyMaster>>>,
     killer: Mutex<Option<Box<dyn Killer>>>,
+    adapter: Option<Box<dyn IngestAdapter>>,
+    tail: Mutex<FileTail>,
+    metrics: Mutex<Vec<MetricPoint>>,
     dirty: AtomicBool,
     idle: AtomicBool,
+    ended: AtomicBool,
     last_output: Mutex<Instant>,
     total_bytes: AtomicU64,
+}
+
+impl Entry {
+    fn new(meta: SessionSnapshot, max: usize, adapter: Option<Box<dyn IngestAdapter>>) -> Self {
+        Self {
+            meta: Mutex::new(meta),
+            output: Mutex::new(OutputBuffer::new(max)),
+            writer: Mutex::new(None),
+            master: Mutex::new(None),
+            killer: Mutex::new(None),
+            adapter,
+            tail: Mutex::new(FileTail::default()),
+            metrics: Mutex::new(Vec::new()),
+            dirty: AtomicBool::new(false),
+            idle: AtomicBool::new(false),
+            ended: AtomicBool::new(false),
+            last_output: Mutex::new(Instant::now()),
+            total_bytes: AtomicU64::new(0),
+        }
+    }
+
+    fn is_managed(&self) -> bool {
+        self.meta.lock().unwrap().kind == "managed"
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -180,21 +299,28 @@ impl Default for CoreSettings {
     }
 }
 
+pub type ProjectResolver = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
 struct Inner {
     host_id: String,
     bus: EventBus,
     storage: Arc<StorageManager>,
     engine: Mutex<StateEngine>,
     procs: ProcessManager,
-    sessions: RwLock<HashMap<String, Arc<LiveSession>>>,
+    sessions: RwLock<HashMap<String, Arc<Entry>>>,
     settings: RwLock<CoreSettings>,
     next_sink: AtomicU64,
+    notifier: RwLock<Option<Arc<NotificationManager>>>,
+    resolver: RwLock<Option<ProjectResolver>>,
+    ticks: AtomicU64,
 }
 
 #[derive(Clone)]
 pub struct SessionManager {
     inner: Arc<Inner>,
 }
+
+const ADAPTERS: [&str; 3] = ["codex_jsonl", "training_jsonl", "agentdock_jsonl"];
 
 impl SessionManager {
     pub fn new(
@@ -213,6 +339,9 @@ impl SessionManager {
             sessions: RwLock::new(HashMap::new()),
             settings: RwLock::new(settings),
             next_sink: AtomicU64::new(1),
+            notifier: RwLock::new(None),
+            resolver: RwLock::new(None),
+            ticks: AtomicU64::new(0),
         });
         Self::spawn_ticker(Arc::downgrade(&inner));
         Self { inner }
@@ -230,52 +359,83 @@ impl SessionManager {
         f(&mut self.inner.settings.write().unwrap());
     }
 
-    /// Periodic work: flush throttled snapshot updates and infer idle state.
+    pub fn set_notifier(&self, n: Arc<NotificationManager>) {
+        *self.inner.notifier.write().unwrap() = Some(n);
+    }
+
+    /// Maps a working directory to a registered project (FR-09 project detection).
+    pub fn set_project_resolver(&self, r: ProjectResolver) {
+        *self.inner.resolver.write().unwrap() = Some(r);
+    }
+
+    fn notifier(&self) -> Option<Arc<NotificationManager>> {
+        self.inner.notifier.read().unwrap().clone()
+    }
+
     fn spawn_ticker(weak: Weak<Inner>) {
         thread::Builder::new()
             .name("agentdock-session-ticker".into())
             .spawn(move || loop {
                 thread::sleep(Duration::from_millis(500));
                 let Some(inner) = weak.upgrade() else { break };
-                let mgr = SessionManager { inner };
-                mgr.tick();
+                SessionManager { inner }.tick();
             })
             .expect("spawn ticker thread");
     }
 
-    fn tick(&self) {
-        let idle_after = self.inner.settings.read().unwrap().idle_after;
-        let sessions: Vec<(String, Arc<LiveSession>)> = self
-            .inner
+    fn entries(&self) -> Vec<(String, Arc<Entry>)> {
+        self.inner
             .sessions
             .read()
             .unwrap()
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        for (id, s) in sessions {
-            let silent_for = s.last_output.lock().unwrap().elapsed();
-            if silent_for >= idle_after && !s.idle.load(Ordering::Relaxed) {
-                let tr = self.inner.engine.lock().unwrap().infer_activity(
-                    &id,
-                    false,
-                    &format!(
-                        "no output for {}s (inferred; not necessarily waiting for input)",
-                        idle_after.as_secs()
-                    ),
-                );
-                if let Some(tr) = tr {
-                    s.idle.store(true, Ordering::Relaxed);
-                    self.on_transition(&tr);
+            .collect()
+    }
+
+    fn tick(&self) {
+        let idle_after = self.inner.settings.read().unwrap().idle_after;
+        for (id, s) in self.entries() {
+            if s.killer.lock().unwrap().is_some() {
+                let silent_for = s.last_output.lock().unwrap().elapsed();
+                if silent_for >= idle_after && !s.idle.load(Ordering::Relaxed) {
+                    let tr = self.inner.engine.lock().unwrap().infer_activity(
+                        &id,
+                        false,
+                        &format!(
+                            "no output for {}s (inferred; not necessarily waiting for input)",
+                            idle_after.as_secs()
+                        ),
+                    );
+                    if let Some(tr) = tr {
+                        s.idle.store(true, Ordering::Relaxed);
+                        self.on_transition(&tr);
+                    }
                 }
             }
             if s.dirty.swap(false, Ordering::AcqRel) {
                 self.publish_snapshot(&id, &s, false);
             }
         }
+        if self
+            .inner
+            .ticks
+            .fetch_add(1, Ordering::Relaxed)
+            .is_multiple_of(4)
+        {
+            if let Some(n) = self.notifier() {
+                let snaps: Vec<SessionSnapshot> = self
+                    .entries()
+                    .iter()
+                    .map(|(id, e)| self.merged(id, e))
+                    .filter(|s| s.live)
+                    .collect();
+                n.on_tick(&snaps, chrono::Local::now().fixed_offset());
+            }
+        }
     }
 
-    fn get(&self, id: &str) -> Result<Arc<LiveSession>, SessionError> {
+    fn get(&self, id: &str) -> Result<Arc<Entry>, SessionError> {
         self.inner
             .sessions
             .read()
@@ -285,8 +445,7 @@ impl SessionManager {
             .ok_or_else(|| SessionError::NotFound(id.to_string()))
     }
 
-    /// Merge state-engine data into the session metadata and publish it.
-    fn publish_snapshot(&self, id: &str, s: &LiveSession, persist: bool) {
+    fn publish_snapshot(&self, id: &str, s: &Entry, persist: bool) {
         let snap = self.merged(id, s);
         if persist {
             if let Err(e) = self.inner.storage.upsert_session(&snap) {
@@ -296,19 +455,20 @@ impl SessionManager {
         self.inner.bus.publish(BusMessage::SessionUpdated(snap));
     }
 
-    fn merged(&self, id: &str, s: &LiveSession) -> SessionSnapshot {
-        {
-            let mut meta = s.meta.lock().unwrap();
-            if let Some(t) = self.inner.engine.lock().unwrap().get(id) {
-                meta.state = t.state;
-                meta.confidence = t.confidence;
-                meta.state_reason = t.reason.clone();
-                meta.exit_code = t.exit_code.or(meta.exit_code);
-                meta.progress = t.progress;
-            }
-            meta.output_bytes = s.total_bytes.load(Ordering::Relaxed);
-            meta.clone()
+    /// Merge state-engine data into the session metadata.
+    fn merged(&self, id: &str, s: &Entry) -> SessionSnapshot {
+        let mut meta = s.meta.lock().unwrap();
+        if let Some(t) = self.inner.engine.lock().unwrap().get(id) {
+            meta.state = t.state;
+            meta.confidence = t.confidence;
+            meta.state_reason = t.reason.clone();
+            meta.exit_code = t.exit_code.or(meta.exit_code);
+            meta.progress = t.progress;
         }
+        if meta.kind == "managed" {
+            meta.output_bytes = s.total_bytes.load(Ordering::Relaxed);
+        }
+        meta.clone()
     }
 
     fn on_transition(&self, tr: &Transition) {
@@ -319,26 +479,201 @@ impl SessionManager {
         if let Ok(s) = self.get(&tr.session_id) {
             s.idle.store(tr.to == SessionState::Idle, Ordering::Relaxed);
             self.publish_snapshot(&tr.session_id, &s, true);
+            if let Some(n) = self.notifier() {
+                n.on_transition(tr, &self.merged(&tr.session_id, &s));
+            }
         }
     }
 
-    /// Single entry point for every event: persist -> state engine -> bus.
+    /// Create (or revive from storage) an observed session for an external event.
+    fn ensure_observed(&self, ev: &AgentDockEvent) -> Option<Arc<Entry>> {
+        if ev.session_id == "system" {
+            return None;
+        }
+        if let Ok(e) = self.get(&ev.session_id) {
+            return Some(e);
+        }
+        let stored = self
+            .inner
+            .storage
+            .get_session(&ev.session_id)
+            .ok()
+            .flatten();
+        let agent = ev
+            .payload
+            .get("agent")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let cwd = ev
+            .payload
+            .get("cwd")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let label = match agent.as_deref() {
+            Some("claude_code") => "Claude Code".to_string(),
+            Some("codex") => "Codex".to_string(),
+            Some("training") => "Training".to_string(),
+            _ => ev.source.clone(),
+        };
+        let snap = stored.unwrap_or_else(|| {
+            let dir_name = cwd.as_deref().and_then(|c| {
+                c.replace('\\', "/")
+                    .trim_end_matches('/')
+                    .rsplit('/')
+                    .next()
+                    .map(str::to_string)
+            });
+            let project_id = ev.project_id.clone().or_else(|| {
+                cwd.as_deref().and_then(|c| {
+                    self.inner
+                        .resolver
+                        .read()
+                        .unwrap()
+                        .as_ref()
+                        .and_then(|r| r(c))
+                })
+            });
+            SessionSnapshot {
+                id: ev.session_id.clone(),
+                name: match dir_name {
+                    Some(d) if !d.is_empty() => format!("{label} · {d}"),
+                    _ => label.clone(),
+                },
+                kind: "observed".into(),
+                shell: ShellKind::External {
+                    label: label.clone(),
+                },
+                shell_label: label.clone(),
+                command: None,
+                cwd: cwd.clone(),
+                project_id,
+                host_id: ev.host_id.clone(),
+                state: SessionState::Unknown,
+                confidence: Confidence::Unknown,
+                state_reason: "observed session".into(),
+                pid: None,
+                created_at: ev.timestamp.clone(),
+                started_at: Some(ev.timestamp.clone()),
+                ended_at: None,
+                exit_code: None,
+                last_activity: None,
+                last_output_at: None,
+                progress: None,
+                error: None,
+                output_bytes: 0,
+                live: true,
+                agent: agent.clone(),
+                parent_session_id: ev.parent_session_id.clone().filter(|p| p != &ev.session_id),
+                subagents: vec![],
+                training: None,
+                plan: None,
+                tool_calls: 0,
+                last_event_at: None,
+                io_mode: "none".into(),
+                adapter: Some(ev.source.clone()),
+                adapter_errors: 0,
+            }
+        });
+        {
+            let mut eng = self.inner.engine.lock().unwrap();
+            if eng.get(&ev.session_id).is_none() {
+                if snap.live {
+                    eng.register(&ev.session_id);
+                } else {
+                    eng.restore(
+                        &ev.session_id,
+                        snap.state,
+                        snap.confidence,
+                        &snap.state_reason,
+                        snap.exit_code,
+                    );
+                }
+            }
+        }
+        let entry = Arc::new(Entry::new(snap, 0, None));
+        self.inner
+            .sessions
+            .write()
+            .unwrap()
+            .insert(ev.session_id.clone(), entry.clone());
+        Some(entry)
+    }
+
+    /// Single entry point for every event: persist -> metadata -> state engine -> bus.
     pub fn dispatch(&self, ev: AgentDockEvent) -> ApplyOutcome {
         match self.inner.storage.insert_event(&ev) {
             Ok(false) => return ApplyOutcome::Duplicate,
             Ok(true) => {}
             Err(e) => eprintln!("[agentdock] failed to persist event {}: {e}", ev.event_id),
         }
+        let entry = self.ensure_observed(&ev);
+        if let Some(e) = &entry {
+            let observed = !e.is_managed();
+            // A finished observed session that starts again (e.g. resumed) begins a new lifecycle.
+            if observed && ev.event_type == types::SESSION_STARTED {
+                let mut eng = self.inner.engine.lock().unwrap();
+                if eng
+                    .get(&ev.session_id)
+                    .is_some_and(|t| t.state.is_terminal())
+                {
+                    eng.restore(
+                        &ev.session_id,
+                        SessionState::Created,
+                        Confidence::Observed,
+                        "session restarted",
+                        None,
+                    );
+                    let mut m = e.meta.lock().unwrap();
+                    m.live = true;
+                    m.ended_at = None;
+                }
+            }
+            {
+                let mut m = e.meta.lock().unwrap();
+                let mut hist = e.metrics.lock().unwrap();
+                let m = &mut *m;
+                meta::apply(
+                    MetaTarget {
+                        agent: &mut m.agent,
+                        cwd: &mut m.cwd,
+                        last_activity: &mut m.last_activity,
+                        last_event_at: &mut m.last_event_at,
+                        subagents: &mut m.subagents,
+                        training: &mut m.training,
+                        plan: &mut m.plan,
+                        tool_calls: &mut m.tool_calls,
+                    },
+                    &ev,
+                    &mut hist,
+                );
+                if observed && meta::is_terminal_event(&ev.event_type) {
+                    m.live = false;
+                    m.ended_at = Some(ev.timestamp.clone());
+                }
+            }
+        }
         let outcome = self.inner.engine.lock().unwrap().apply(&ev);
         self.inner.bus.publish(BusMessage::Event(ev.clone()));
         match &outcome {
             ApplyOutcome::Changed(tr) => self.on_transition(tr),
-            ApplyOutcome::NoChange => {
-                if let Ok(s) = self.get(&ev.session_id) {
-                    self.publish_snapshot(&ev.session_id, &s, true);
+            ApplyOutcome::NoChange | ApplyOutcome::Ignored(_) => {
+                if let Some(e) = &entry {
+                    self.publish_snapshot(&ev.session_id, e, true);
                 }
             }
-            _ => {}
+            ApplyOutcome::Duplicate => {}
+        }
+        if ev.event_type == types::RESOURCE_WARNING {
+            if let (Some(n), Some(w)) = (
+                self.notifier(),
+                ev.payload.get("warnings").and_then(|w| w.as_array()),
+            ) {
+                let ws: Vec<String> = w
+                    .iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect();
+                n.on_resource_warning(&ws);
+            }
         }
         outcome
     }
@@ -371,12 +706,48 @@ impl SessionManager {
     pub fn create_session(&self, spec: SessionSpec) -> Result<SessionSnapshot, SessionError> {
         let cols = spec.cols.unwrap_or(120);
         let rows = spec.rows.unwrap_or(30);
+        let adapter_id = spec.adapter.clone().filter(|a| !a.is_empty()).or_else(|| {
+            spec.jsonl_file
+                .as_ref()
+                .filter(|f| !f.trim().is_empty())
+                .map(|_| "training_jsonl".to_string())
+        });
+        if let Some(a) = &adapter_id {
+            if !ADAPTERS.contains(&a.as_str()) {
+                return Err(SessionError::InvalidRequest(format!(
+                    "unknown adapter '{a}'"
+                )));
+            }
+        }
+        let io_mode = match spec.io_mode.as_deref().filter(|m| !m.is_empty()) {
+            Some("pty") => "pty",
+            Some("pipe") => "pipe",
+            Some(other) => {
+                return Err(SessionError::InvalidRequest(format!(
+                    "unknown io_mode '{other}'"
+                )))
+            }
+            None if adapter_id.is_some() => "pipe",
+            None => "pty",
+        };
+        let jsonl_file = spec
+            .jsonl_file
+            .as_deref()
+            .map(str::trim)
+            .filter(|f| !f.is_empty())
+            .map(PathBuf::from);
+        if let Some(f) = &jsonl_file {
+            if f.as_os_str().len() > 1024 || f.is_dir() {
+                return Err(SessionError::InvalidRequest("invalid jsonl_file".into()));
+            }
+        }
         let req = build_spawn(
             &spec.shell,
             spec.command.as_deref(),
             spec.cwd.as_deref(),
             cols,
             rows,
+            io_mode == "pipe",
         )
         .map_err(SessionError::InvalidRequest)?;
         let name = spec
@@ -393,6 +764,11 @@ impl SessionManager {
             .map(mask_secrets);
 
         let id = uuid::Uuid::new_v4().to_string();
+        let agent = match adapter_id.as_deref() {
+            Some("codex_jsonl") => Some("codex".to_string()),
+            Some("training_jsonl") => Some("training".to_string()),
+            _ => None,
+        };
         let snap = SessionSnapshot {
             id: id.clone(),
             name: name.unwrap_or_else(|| {
@@ -422,25 +798,29 @@ impl SessionManager {
             error: None,
             output_bytes: 0,
             live: true,
+            agent,
+            parent_session_id: None,
+            subagents: vec![],
+            training: None,
+            plan: None,
+            tool_calls: 0,
+            last_event_at: None,
+            io_mode: io_mode.into(),
+            adapter: adapter_id.clone(),
+            adapter_errors: 0,
         };
         let max = self.inner.settings.read().unwrap().output_buffer_bytes;
-        let live = Arc::new(LiveSession {
-            meta: Mutex::new(snap.clone()),
-            output: Mutex::new(OutputBuffer {
-                data: String::new(),
-                max,
-                carry: Vec::new(),
-                sinks: HashMap::new(),
-                line_acc: String::new(),
-            }),
-            writer: Mutex::new(None),
-            master: Mutex::new(None),
-            killer: Mutex::new(None),
-            dirty: AtomicBool::new(false),
-            idle: AtomicBool::new(false),
-            last_output: Mutex::new(Instant::now()),
-            total_bytes: AtomicU64::new(0),
-        });
+        let live = Arc::new(Entry::new(
+            snap.clone(),
+            max,
+            adapter_id.as_deref().and_then(line_adapter),
+        ));
+        if let Some(f) = &jsonl_file {
+            let mut t = live.tail.lock().unwrap();
+            // Follow only lines written after the session starts.
+            t.offset = std::fs::metadata(f).map(|m| m.len()).unwrap_or(0);
+            t.path = Some(f.clone());
+        }
         self.inner.engine.lock().unwrap().register(&id);
         self.inner
             .sessions
@@ -453,7 +833,7 @@ impl SessionManager {
             &snap,
             types::SESSION_STARTED,
             Confidence::Observed,
-            json!({"shell": snap.shell_label, "command": snap.command, "cwd": snap.cwd, "managed": true}),
+            json!({"shell": snap.shell_label, "command": snap.command, "cwd": snap.cwd, "managed": true, "io_mode": io_mode, "adapter": adapter_id}),
         ));
 
         let proc = match self.inner.procs.spawn(&req) {
@@ -466,6 +846,7 @@ impl SessionManager {
                     m.live = false;
                     m.ended_at = Some(now_rfc3339());
                 }
+                live.ended.store(true, Ordering::Release);
                 self.dispatch(self.event(
                     &snap,
                     types::SESSION_FAILED,
@@ -496,24 +877,36 @@ impl SessionManager {
             json!({"pid": pid, "program": req.program}),
         ));
 
-        // Reader thread: drains the PTY regardless of UI state.
+        // Reader thread: drains output regardless of UI state.
         let (done_tx, done_rx) = mpsc::channel::<()>();
         {
             let mgr = self.clone();
             let live = live.clone();
-            let mut reader = proc.reader;
+            let output = proc.output;
             let id = id.clone();
             thread::Builder::new()
-                .name(format!("pty-reader-{id}"))
+                .name(format!("session-reader-{id}"))
                 .spawn(move || {
-                    let mut buf = [0u8; 16 * 1024];
-                    loop {
-                        match reader.read(&mut buf) {
-                            Ok(0) | Err(_) => break,
-                            Ok(n) => mgr.on_output(&id, &live, &buf[..n]),
-                        }
+                    while let Ok(msg) = output.recv() {
+                        mgr.on_output(&id, &live, msg);
                     }
                     let _ = done_tx.send(());
+                })
+                .map_err(|e| SessionError::Io(e.to_string()))?;
+        }
+
+        // File follower for jsonl_file.
+        if jsonl_file.is_some() {
+            let mgr = self.clone();
+            let live = live.clone();
+            let id = id.clone();
+            thread::Builder::new()
+                .name(format!("session-tail-{id}"))
+                .spawn(move || {
+                    while !live.ended.load(Ordering::Acquire) {
+                        mgr.drain_tail(&id, &live);
+                        thread::sleep(Duration::from_millis(300));
+                    }
                 })
                 .map_err(|e| SessionError::Io(e.to_string()))?;
         }
@@ -525,7 +918,7 @@ impl SessionManager {
             let mut child = proc.child;
             let id = id.clone();
             thread::Builder::new()
-                .name(format!("pty-waiter-{id}"))
+                .name(format!("session-waiter-{id}"))
                 .spawn(move || {
                     let code = child.wait().ok().flatten();
                     // Give ConPTY a moment to flush the final output, then close
@@ -541,41 +934,133 @@ impl SessionManager {
         Ok(self.snapshot(&id).unwrap_or(snap))
     }
 
-    fn on_output(&self, id: &str, live: &LiveSession, bytes: &[u8]) {
+    fn ingest_ctx(&self, id: &str, live: &Entry) -> IngestContext {
+        IngestContext {
+            host_id: self.inner.host_id.clone(),
+            project_id: live.meta.lock().unwrap().project_id.clone(),
+            session_id: id.to_string(),
+        }
+    }
+
+    fn feed_lines(&self, id: &str, live: &Entry, lines: Vec<String>) {
+        let Some(adapter) = &live.adapter else { return };
+        if lines.is_empty() {
+            return;
+        }
+        let ctx = self.ingest_ctx(id, live);
+        for line in lines {
+            match adapter.parse_record(&line, &ctx) {
+                Ok(evs) => {
+                    for ev in evs {
+                        self.dispatch(ev);
+                    }
+                }
+                Err(_) => {
+                    // Malformed record: counted, never fatal.
+                    live.meta.lock().unwrap().adapter_errors += 1;
+                    live.dirty.store(true, Ordering::Release);
+                }
+            }
+        }
+    }
+
+    /// Read new complete lines from the followed JSONL file.
+    fn drain_tail(&self, id: &str, live: &Entry) {
+        let lines = {
+            let mut t = live.tail.lock().unwrap();
+            let Some(path) = t.path.clone() else { return };
+            let Ok(mut f) = std::fs::File::open(&path) else {
+                return;
+            };
+            let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+            if len < t.offset {
+                // Truncated / rotated: start over.
+                t.offset = 0;
+                t.partial.clear();
+            }
+            if len == t.offset || f.seek(SeekFrom::Start(t.offset)).is_err() {
+                return;
+            }
+            let mut buf = Vec::new();
+            if (&mut f)
+                .take(4 * 1024 * 1024)
+                .read_to_end(&mut buf)
+                .is_err()
+            {
+                return;
+            }
+            t.offset += buf.len() as u64;
+            t.partial.push_str(&String::from_utf8_lossy(&buf));
+            let mut lines = Vec::new();
+            while let Some(i) = t.partial.find('\n') {
+                let l: String = t.partial.drain(..=i).collect();
+                lines.push(l.trim_end().to_string());
+            }
+            if t.partial.len() > MAX_PENDING_LINE {
+                t.partial.clear();
+            }
+            lines
+        };
+        self.feed_lines(id, live, lines);
+    }
+
+    fn on_output(&self, id: &str, live: &Entry, msg: OutputMsg) {
+        let OutputMsg { stream, data } = msg;
         // ConPTY may ask for the cursor position on start-up and block until it
         // gets an answer. Answer it here so hidden sessions never stall, and keep
         // the query away from xterm.js so it is not answered twice.
         let mut cleaned: Vec<u8>;
-        let bytes = if contains(bytes, DSR_QUERY) {
+        let bytes: &[u8] = if stream == Stream::Pty && contains(&data, DSR_QUERY) {
             if let Some(w) = live.writer.lock().unwrap().as_mut() {
                 let _ = w.write_all(b"\x1b[1;1R");
                 let _ = w.flush();
             }
-            cleaned = Vec::with_capacity(bytes.len());
+            cleaned = Vec::with_capacity(data.len());
             let mut i = 0;
-            while i < bytes.len() {
-                if bytes[i..].starts_with(DSR_QUERY) {
+            while i < data.len() {
+                if data[i..].starts_with(DSR_QUERY) {
                     i += DSR_QUERY.len();
                 } else {
-                    cleaned.push(bytes[i]);
+                    cleaned.push(data[i]);
                     i += 1;
                 }
             }
             &cleaned[..]
         } else {
-            bytes
+            &data
         };
         live.total_bytes
             .fetch_add(bytes.len() as u64, Ordering::Relaxed);
         *live.last_output.lock().unwrap() = Instant::now();
-        let line = {
+        let (line, adapter_lines) = {
             let mut out = live.output.lock().unwrap();
-            let text = out.decode(bytes);
+            let text = match stream {
+                Stream::Stderr => out.err.decode(bytes),
+                _ => out.out.decode(bytes),
+            };
             if text.is_empty() {
                 return;
             }
-            out.push(&text);
-            out.last_line(&text)
+            let adapter_lines = match stream {
+                _ if live.adapter.is_none() => vec![],
+                Stream::Pty => out.take_lines(&text),
+                Stream::Stdout => vec![text.trim_end_matches(['\r', '\n']).to_string()],
+                Stream::Stderr => vec![],
+            };
+            // Pipes carry bare '\n'; the terminal view needs CRLF.
+            let display = if stream == Stream::Pty {
+                text.clone()
+            } else {
+                text.replace("\r\n", "\n").replace('\n', "\r\n")
+            };
+            out.push(&display);
+            // With an adapter, activity comes from structured events instead of raw JSON lines.
+            let line = if live.adapter.is_some() && stream != Stream::Stderr {
+                None
+            } else {
+                out.last_line(&text)
+            };
+            (line, adapter_lines)
         };
         {
             let mut m = live.meta.lock().unwrap();
@@ -595,23 +1080,34 @@ impl SessionManager {
                 self.on_transition(&tr);
             }
         }
+        self.feed_lines(id, live, adapter_lines);
     }
 
     fn on_exit(
         &self,
         id: &str,
-        live: &LiveSession,
+        live: &Entry,
         code: Option<i64>,
         pid: Option<u32>,
         elapsed: Duration,
     ) {
-        {
+        let rest = {
             let mut out = live.output.lock().unwrap();
-            if !out.carry.is_empty() {
-                let rest = String::from_utf8_lossy(&std::mem::take(&mut out.carry)).into_owned();
+            let a = out.out.flush();
+            let b = out.err.flush();
+            let rest = a + &b;
+            if !rest.is_empty() {
                 out.push(&rest);
             }
+            // A trailing PTY line without newline still counts for the adapter.
+            std::mem::take(&mut out.pending_line)
+        };
+        if live.adapter.is_some() && !rest.trim().is_empty() {
+            self.feed_lines(id, live, vec![rest]);
         }
+        // Final read of the followed file before the exit is recorded.
+        self.drain_tail(id, live);
+        live.ended.store(true, Ordering::Release);
         live.writer.lock().unwrap().take();
         live.killer.lock().unwrap().take();
         live.master.lock().unwrap().take();
@@ -678,26 +1174,27 @@ impl SessionManager {
         Some(self.merged(id, &s))
     }
 
-    /// Live sessions of this run plus sessions stored from previous runs.
+    /// In-memory sessions plus sessions stored from previous runs.
     pub fn list_sessions(&self) -> Vec<SessionSnapshot> {
-        let ids: Vec<String> = self
-            .inner
-            .sessions
-            .read()
-            .unwrap()
-            .keys()
-            .cloned()
-            .collect();
-        let mut out: Vec<SessionSnapshot> = ids.iter().filter_map(|id| self.snapshot(id)).collect();
+        let entries = self.entries();
+        let ids: Vec<&String> = entries.iter().map(|(id, _)| id).collect();
+        let mut out: Vec<SessionSnapshot> =
+            entries.iter().map(|(id, e)| self.merged(id, e)).collect();
         if let Ok(stored) = self.inner.storage.list_sessions(500) {
             for s in stored {
-                if !ids.contains(&s.id) {
+                if !ids.contains(&&s.id) {
                     out.push(s);
                 }
             }
         }
         out.sort_by(|a, b| b.created_at.cmp(&a.created_at));
         out
+    }
+
+    pub fn training_metrics(&self, id: &str) -> Vec<MetricPoint> {
+        self.get(id)
+            .map(|e| e.metrics.lock().unwrap().clone())
+            .unwrap_or_default()
     }
 
     pub fn write_input(&self, id: &str, data: &str) -> Result<(), SessionError> {
@@ -733,19 +1230,12 @@ impl SessionManager {
     }
 
     pub fn stop_all(&self) {
-        let ids: Vec<String> = self
-            .inner
-            .sessions
-            .read()
-            .unwrap()
-            .keys()
-            .cloned()
-            .collect();
-        for id in ids {
+        for (id, _) in self.entries() {
             let _ = self.stop(&id);
         }
     }
 
+    /// Managed sessions whose process is alive.
     pub fn running_count(&self) -> usize {
         self.inner
             .sessions
@@ -756,16 +1246,30 @@ impl SessionManager {
             .count()
     }
 
-    /// (session_id, pid) of every live process; used by the ResourceMonitor.
-    pub fn live_pids(&self) -> Vec<(String, u32)> {
-        self.inner
-            .sessions
-            .read()
-            .unwrap()
+    /// Observed sessions that received an event within `within`.
+    pub fn active_observed_count(&self, within: Duration) -> usize {
+        let now = chrono::Local::now().fixed_offset();
+        self.entries()
             .iter()
+            .filter(|(_, e)| {
+                let m = e.meta.lock().unwrap();
+                m.kind == "observed"
+                    && m.live
+                    && m.last_event_at
+                        .as_deref()
+                        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+                        .is_some_and(|t| (now - t).num_seconds() < within.as_secs() as i64)
+            })
+            .count()
+    }
+
+    /// (session_id, pid) of every live managed process; used by the ResourceMonitor.
+    pub fn live_pids(&self) -> Vec<(String, u32)> {
+        self.entries()
+            .into_iter()
             .filter_map(|(id, s)| {
                 let m = s.meta.lock().unwrap();
-                if m.live {
+                if m.live && m.kind == "managed" {
                     m.pid.map(|p| (id.clone(), p))
                 } else {
                     None
@@ -778,6 +1282,11 @@ impl SessionManager {
     /// atomically, so no output is lost or duplicated between snapshot and stream.
     pub fn attach_output(&self, id: &str, sink: OutputSink) -> Result<u64, SessionError> {
         let s = self.get(id)?;
+        if !s.is_managed() {
+            return Err(SessionError::InvalidRequest(
+                "observed session has no terminal output (read-only)".into(),
+            ));
+        }
         let attach_id = self.inner.next_sink.fetch_add(1, Ordering::Relaxed);
         let mut out = s.output.lock().unwrap();
         if !out.data.is_empty() && !sink(out.data.clone()) {
@@ -796,7 +1305,9 @@ impl SessionManager {
     /// Current scrollback of a live session, or the persisted tail of an old one.
     pub fn output_text(&self, id: &str) -> Option<String> {
         if let Ok(s) = self.get(id) {
-            return Some(s.output.lock().unwrap().data.clone());
+            if s.is_managed() {
+                return Some(s.output.lock().unwrap().data.clone());
+            }
         }
         self.inner.storage.get_output_tail(id).ok().flatten()
     }
@@ -834,29 +1345,15 @@ mod tests {
 
     #[test]
     fn utf8_decode_across_chunks() {
-        let mut b = OutputBuffer {
-            data: String::new(),
-            max: 1024,
-            carry: vec![],
-            sinks: HashMap::new(),
-            line_acc: String::new(),
-        };
+        let mut d = Utf8Decoder::default();
         let bytes = "한글".as_bytes();
-        let a = b.decode(&bytes[..2]);
-        assert_eq!(a, "");
-        let c = b.decode(&bytes[2..]);
-        assert_eq!(c, "한글");
+        assert_eq!(d.decode(&bytes[..2]), "");
+        assert_eq!(d.decode(&bytes[2..]), "한글");
     }
 
     #[test]
     fn ring_buffer_bounded() {
-        let mut b = OutputBuffer {
-            data: String::new(),
-            max: 10,
-            carry: vec![],
-            sinks: HashMap::new(),
-            line_acc: String::new(),
-        };
+        let mut b = OutputBuffer::new(10);
         b.push("0123456789abc");
         assert_eq!(b.data, "3456789abc");
         b.push("가나다");
@@ -866,13 +1363,7 @@ mod tests {
 
     #[test]
     fn last_line_masked() {
-        let mut b = OutputBuffer {
-            data: String::new(),
-            max: 10,
-            carry: vec![],
-            sinks: HashMap::new(),
-            line_acc: String::new(),
-        };
+        let mut b = OutputBuffer::new(10);
         assert_eq!(
             b.last_line("\x1b[32mstep 1\x1b[0m\r\n").as_deref(),
             Some("step 1")
@@ -881,5 +1372,16 @@ mod tests {
             b.last_line("token=abc123\r\n\r\n").as_deref(),
             Some("token=***MASKED***")
         );
+    }
+
+    #[test]
+    fn pty_lines_split() {
+        let mut b = OutputBuffer::new(1024);
+        assert!(b.take_lines("{\"a\":").is_empty());
+        assert_eq!(
+            b.take_lines("1}\r\n{\"b\":2}\r\npart"),
+            vec!["{\"a\":1}", "{\"b\":2}"]
+        );
+        assert_eq!(b.pending_line, "part");
     }
 }

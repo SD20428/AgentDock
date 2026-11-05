@@ -3,9 +3,13 @@
 Desktop dashboard (Tauri 2 + Rust + React) that shows the state of terminal jobs — PowerShell,
 CMD, WSL — without having to look at the terminal. Product requirements: [`PRDV1.md`](PRDV1.md).
 
-Status: **Phase 0 (foundation), Phase 1 (terminal monitoring MVP) and Phase 2 (projects, system
-monitor, WSL) implemented and tested on Windows 11.** AI agent integration (Claude Code, Codex)
-and training monitoring are designed as adapter interfaces and shown as "개발 예정" in the UI.
+Status (Windows 11, tested): Phase 0–2 plus
+* **Session Supervisor** — sessions run in a background process; the GUI can close/crash/restart and re-attach,
+* **Claude Code hooks** — observed Claude sessions, sub-agent tree, waiting-for-input/approval states,
+* **Codex `exec --json`** and **training JSONL** adapters (determinate progress, loss/accuracy charts, ETA estimate),
+* **Notifications** — in-app list + Windows toasts, per-type toggles, cooldown.
+
+See [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md).
 
 ## Requirements
 
@@ -29,12 +33,15 @@ cd src-tauri; cargo test          # Rust unit + integration tests (spawn real Po
 | Path | Role |
 |---|---|
 | `schemas/agentdock-event-v1.schema.json` | shared event contract (Rust ↔ Python prototype) + `examples/` fixtures |
-| `src-tauri/src/core/` | Rust core: `event`, `state` (StateEngine), `event_bus`, `session` (SessionManager), `process` (ProcessManager + PTY abstraction), `resource` (ResourceMonitor) |
+| `src-tauri/src/core/` | Rust core: `event`, `state` (StateEngine), `event_bus`, `session` (SessionManager), `process` (PTY/pipe), `meta` (agents/training), `notify` (NotificationManager), `resource` |
+| `src-tauri/src/supervisor.rs`, `rpc/` | Session Supervisor process and local RPC (server, client) |
+| `src-tauri/src/commands/` | GUI side: supervisor connection + Tauri commands |
+| `src-tauri/src/hook.rs` | `agentdock hook claude` forwarder |
+| `examples/train_demo.py` | demo training script emitting training JSONL |
 | `src-tauri/src/storage/` | StorageManager (SQLite) |
 | `src-tauri/src/workspace/` | WorkspaceManager (projects, WSL detection, read-only Git) |
-| `src-tauri/src/adapters/` | shell adapters + `IngestAdapter` extension point |
+| `src-tauri/src/adapters/` | shell, Claude hooks (+ installer), Codex JSONL, training JSONL |
 | `src-tauri/src/security/` | secret masking, ANSI stripping |
-| `src-tauri/src/commands/` | Tauri IPC commands |
 | `src-tauri/tests/` | integration tests |
 | `src/` | React UI (`pages/`, `components/`, `stores/`, `services/`, `types/`, `lib/`) |
 | `scripts/e2e-cdp.mjs` | GUI end-to-end test through WebView2 DevTools |

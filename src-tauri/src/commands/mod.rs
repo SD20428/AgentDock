@@ -1,227 +1,284 @@
-//! Tauri IPC commands. Thin layer: validation and business logic live in the core.
+//! GUI process: connection to the Session Supervisor + Tauri IPC commands.
+//!
+//! The GUI holds no session state. It (re)starts the supervisor when needed,
+//! keeps one subscribed RPC connection, forwards pushes to the webview as
+//! Tauri events and routes terminal output to per-panel Channels.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 use serde::Serialize;
+use serde_json::{json, Value};
 use tauri::ipc::Channel;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter, State};
 
-use crate::adapters::shell::ShellOption;
-use crate::adapters::{adapter_catalog, shell::available_shells, AdapterInfo};
-use crate::core::event::AgentDockEvent;
-use crate::core::resource::ResourceSample;
-use crate::core::session::{SessionSnapshot, SessionSpec};
-use crate::core::state::ApplyOutcome;
-use crate::core::{AppCore, AppSettings};
-use crate::storage::{Project, TransitionRecord};
-use crate::workspace::{ProjectInfo, WorkspaceManager, WslStatus};
+use crate::rpc::client::{PushHandler, RpcClient};
 
-type Core<'a> = State<'a, Arc<AppCore>>;
-
-#[derive(Serialize)]
-pub struct AppInfo {
-    pub name: &'static str,
-    pub version: &'static str,
-    pub host_id: String,
-    pub platform: &'static str,
-    pub db_version: String,
-    pub event_schema_version: &'static str,
-    pub running_sessions: usize,
-    /// Honest capability flag (PRD 7.5): sessions do not survive a full quit yet.
-    pub sessions_survive_quit: bool,
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct SupervisorStatus {
+    pub connected: bool,
+    pub pid: Option<u32>,
+    pub port: Option<u16>,
+    pub version: Option<String>,
+    pub error: Option<String>,
+    /// Number of successful (re)connections in this GUI run.
+    pub connections: u32,
 }
 
-#[tauri::command]
-pub fn app_info(core: Core) -> Result<AppInfo, String> {
-    Ok(AppInfo {
-        name: "AgentDock",
-        version: env!("CARGO_PKG_VERSION"),
-        host_id: core.host_id.clone(),
-        platform: std::env::consts::OS,
-        db_version: core.storage.db_version().map_err(|e| e.to_string())?,
-        event_schema_version: crate::core::event::SCHEMA_VERSION,
-        running_sessions: core.sessions.running_count(),
-        sessions_survive_quit: false,
-    })
+pub struct Gui {
+    app: AppHandle,
+    exe: PathBuf,
+    data_dir: PathBuf,
+    client: RwLock<Option<Arc<RpcClient>>>,
+    channels: Mutex<HashMap<String, Channel<String>>>,
+    /// session id -> live (managed process alive or observed session open)
+    live: Mutex<HashMap<String, bool>>,
+    status: Mutex<SupervisorStatus>,
+    quitting: AtomicBool,
+    connections: AtomicU32,
 }
 
-#[tauri::command]
-pub async fn wsl_status() -> WslStatus {
-    tauri::async_runtime::spawn_blocking(WorkspaceManager::detect_wsl)
-        .await
-        .unwrap_or(WslStatus {
-            installed: false,
-            distros: vec![],
-            default_distro: None,
-            error: Some("detection failed".into()),
+impl Gui {
+    pub fn new(app: AppHandle, data_dir: PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            app,
+            exe: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("agentdock")),
+            data_dir,
+            client: RwLock::new(None),
+            channels: Mutex::new(HashMap::new()),
+            live: Mutex::new(HashMap::new()),
+            status: Mutex::new(SupervisorStatus::default()),
+            quitting: AtomicBool::new(false),
+            connections: AtomicU32::new(0),
         })
+    }
+
+    pub fn live_count(&self) -> usize {
+        self.live.lock().unwrap().values().filter(|v| **v).count()
+    }
+
+    fn set_status(&self, f: impl FnOnce(&mut SupervisorStatus)) {
+        let s = {
+            let mut st = self.status.lock().unwrap();
+            f(&mut st);
+            st.clone()
+        };
+        let _ = self.app.emit("supervisor-status", s);
+    }
+
+    fn push_handler(self: &Arc<Self>) -> PushHandler {
+        let gui = Arc::downgrade(self);
+        Arc::new(move |event: &str, data: Value| {
+            let Some(gui) = gui.upgrade() else { return };
+            match event {
+                "output" => {
+                    let key = data.get("key").and_then(Value::as_str).unwrap_or_default();
+                    let chunk = data
+                        .get("chunk")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let ch = gui.channels.lock().unwrap().get(key).cloned();
+                    if let Some(ch) = ch {
+                        if ch.send(chunk).is_err() {
+                            gui.channels.lock().unwrap().remove(key);
+                        }
+                    }
+                }
+                "session-updated" => {
+                    if let (Some(id), Some(live)) = (
+                        data.get("id").and_then(Value::as_str),
+                        data.get("live").and_then(Value::as_bool),
+                    ) {
+                        gui.live.lock().unwrap().insert(id.to_string(), live);
+                    }
+                    let _ = gui.app.emit(event, data);
+                }
+                "notification" => {
+                    if data.get("toast").and_then(Value::as_bool) == Some(true) {
+                        use tauri_plugin_notification::NotificationExt;
+                        let title = data
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .unwrap_or("AgentDock");
+                        let body = data.get("body").and_then(Value::as_str).unwrap_or("");
+                        let _ = gui
+                            .app
+                            .notification()
+                            .builder()
+                            .title(title)
+                            .body(body)
+                            .show();
+                    }
+                    let _ = gui.app.emit(event, data);
+                }
+                "__closed" => {}
+                _ => {
+                    let _ = gui.app.emit(event, data);
+                }
+            }
+        })
+    }
+
+    /// Keep a connection to the supervisor; restart it if it disappears.
+    pub fn start(self: &Arc<Self>) {
+        let gui = self.clone();
+        tauri::async_runtime::spawn(async move {
+            loop {
+                if gui.quitting.load(Ordering::SeqCst) {
+                    break;
+                }
+                let (exe, dir) = (gui.exe.clone(), gui.data_dir.clone());
+                let info = tauri::async_runtime::spawn_blocking(move || {
+                    crate::supervisor::ensure_running(&exe, &dir, Duration::from_secs(20))
+                })
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r);
+                let info = match info {
+                    Ok(i) => i,
+                    Err(e) => {
+                        gui.set_status(|s| {
+                            s.connected = false;
+                            s.error = Some(e);
+                        });
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        continue;
+                    }
+                };
+                match RpcClient::connect(info.port, &info.token, "gui", true, gui.push_handler())
+                    .await
+                {
+                    Ok(client) => {
+                        let client = Arc::new(client);
+                        *gui.client.write().unwrap() = Some(client.clone());
+                        // Rebuild the live-session cache from the authoritative list.
+                        if let Ok(list) = client.call("list_sessions", json!({})).await {
+                            let mut live = gui.live.lock().unwrap();
+                            live.clear();
+                            for s in list.as_array().into_iter().flatten() {
+                                if let (Some(id), Some(l)) = (
+                                    s.get("id").and_then(Value::as_str),
+                                    s.get("live").and_then(Value::as_bool),
+                                ) {
+                                    live.insert(id.into(), l);
+                                }
+                            }
+                        }
+                        let n = gui.connections.fetch_add(1, Ordering::SeqCst) + 1;
+                        gui.set_status(|s| {
+                            s.connected = true;
+                            s.pid = Some(info.pid);
+                            s.port = Some(info.port);
+                            s.version = Some(info.version.clone());
+                            s.error = None;
+                            s.connections = n;
+                        });
+                        client.closed().await;
+                        *gui.client.write().unwrap() = None;
+                        // Output channels are re-attached by the webview after reconnect.
+                        gui.channels.lock().unwrap().clear();
+                        gui.set_status(|s| {
+                            s.connected = false;
+                            s.error = Some("supervisor connection lost; reconnecting".into());
+                        });
+                    }
+                    Err(e) => gui.set_status(|s| {
+                        s.connected = false;
+                        s.error = Some(format!("connect failed: {e}"));
+                    }),
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        });
+    }
+
+    fn client(&self) -> Result<Arc<RpcClient>, String> {
+        self.client
+            .read()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| "Supervisor에 연결되지 않았습니다 (재연결 중)".to_string())
+    }
+
+    pub async fn call(&self, method: &str, params: Value) -> Result<Value, String> {
+        self.client()?.call(method, params).await
+    }
+
+    pub fn begin_quit(&self) {
+        self.quitting.store(true, Ordering::SeqCst);
+    }
 }
 
-#[tauri::command]
-pub async fn list_shells() -> Vec<ShellOption> {
-    let wsl = wsl_status().await;
-    available_shells(&wsl.distros)
+type G<'a> = State<'a, Arc<Gui>>;
+
+/// Stop every session and the supervisor.
+pub async fn shutdown_all(gui: &Gui) -> Result<(), String> {
+    let client = gui.client.read().unwrap().clone();
+    if let Some(c) = client {
+        c.call("shutdown", json!({"stop_sessions": true})).await?;
+    }
+    Ok(())
 }
 
+/// Generic RPC passthrough for all stateless supervisor methods.
 #[tauri::command]
-pub async fn create_session(core: Core<'_>, spec: SessionSpec) -> Result<SessionSnapshot, String> {
-    let core = core.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        core.sessions
-            .create_session(spec)
-            .map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
+pub async fn rpc(gui: G<'_>, method: String, params: Option<Value>) -> Result<Value, String> {
+    if matches!(
+        method.as_str(),
+        "attach_output" | "detach_output" | "shutdown"
+    ) {
+        return Err(format!("'{method}' is not allowed through rpc"));
+    }
+    gui.call(&method, params.unwrap_or(json!({}))).await
 }
 
+/// Stream a session's output into a Channel. Returns the key to detach with.
 #[tauri::command]
-pub fn list_sessions(core: Core) -> Vec<SessionSnapshot> {
-    core.sessions.list_sessions()
-}
-
-#[tauri::command]
-pub fn get_session(core: Core, id: String) -> Option<SessionSnapshot> {
-    core.sessions.snapshot(&id).or_else(|| {
-        core.sessions
-            .list_sessions()
-            .into_iter()
-            .find(|s| s.id == id)
-    })
-}
-
-#[tauri::command]
-pub async fn stop_session(core: Core<'_>, id: String) -> Result<(), String> {
-    let core = core.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || core.sessions.stop(&id).map_err(|e| e.to_string()))
+pub async fn attach_output(
+    gui: G<'_>,
+    id: String,
+    channel: Channel<String>,
+) -> Result<String, String> {
+    let key = uuid::Uuid::new_v4().to_string();
+    gui.channels.lock().unwrap().insert(key.clone(), channel);
+    match gui
+        .call("attach_output", json!({"id": id, "key": key}))
         .await
-        .map_err(|e| e.to_string())?
+    {
+        Ok(_) => Ok(key),
+        Err(e) => {
+            gui.channels.lock().unwrap().remove(&key);
+            Err(e)
+        }
+    }
 }
 
 #[tauri::command]
-pub fn remove_session(core: Core, id: String) -> Result<(), String> {
-    core.sessions.remove_session(&id).map_err(|e| e.to_string())
+pub async fn detach_output(gui: G<'_>, key: String) -> Result<(), String> {
+    gui.channels.lock().unwrap().remove(&key);
+    let _ = gui.call("detach_output", json!({"key": key})).await;
+    Ok(())
 }
 
 #[tauri::command]
-pub fn write_input(core: Core, id: String, data: String) -> Result<(), String> {
-    core.sessions
-        .write_input(&id, &data)
-        .map_err(|e| e.to_string())
+pub fn supervisor_status(gui: G) -> SupervisorStatus {
+    gui.status.lock().unwrap().clone()
 }
 
+/// mode = "gui": close only the GUI, sessions keep running in the supervisor.
+/// mode = "all": stop all sessions and the supervisor, then exit.
 #[tauri::command]
-pub fn resize_session(core: Core, id: String, cols: u16, rows: u16) -> Result<(), String> {
-    core.sessions
-        .resize(&id, cols, rows)
-        .map_err(|e| e.to_string())
-}
-
-/// Stream output of a session to the UI through a Tauri Channel.
-#[tauri::command]
-pub fn attach_output(core: Core, id: String, channel: Channel<String>) -> Result<u64, String> {
-    core.sessions
-        .attach_output(&id, Box::new(move |chunk| channel.send(chunk).is_ok()))
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub fn detach_output(core: Core, id: String, attach_id: u64) {
-    core.sessions.detach_output(&id, attach_id)
-}
-
-#[tauri::command]
-pub fn session_output_text(core: Core, id: String) -> Option<String> {
-    core.sessions.output_text(&id)
-}
-
-#[tauri::command]
-pub fn list_events(
-    core: Core,
-    session_id: Option<String>,
-    project_id: Option<String>,
-    limit: Option<u32>,
-) -> Result<Vec<AgentDockEvent>, String> {
-    core.storage
-        .list_events(
-            session_id.as_deref(),
-            project_id.as_deref(),
-            limit.unwrap_or(200).min(2000),
-        )
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub fn list_transitions(core: Core, session_id: String) -> Result<Vec<TransitionRecord>, String> {
-    core.storage
-        .list_transitions(&session_id)
-        .map_err(|e| e.to_string())
-}
-
-/// Ingest an AgentDock Event v1 JSON document (adapter / prototype entry point).
-#[tauri::command]
-pub fn ingest_event(core: Core, json: String) -> Result<String, String> {
-    let ev = AgentDockEvent::from_json(&json).map_err(|e| e.to_string())?;
-    Ok(match core.sessions.ingest_event(ev)? {
-        ApplyOutcome::Duplicate => "duplicate".into(),
-        ApplyOutcome::Ignored(r) => format!("ignored: {r}"),
-        ApplyOutcome::NoChange => "stored".into(),
-        ApplyOutcome::Changed(t) => format!("state {} -> {}", t.from.as_str(), t.to.as_str()),
-    })
-}
-
-#[tauri::command]
-pub fn get_settings(core: Core) -> AppSettings {
-    core.settings()
-}
-
-#[tauri::command]
-pub fn save_settings(core: Core, settings: AppSettings) -> Result<AppSettings, String> {
-    core.save_settings(settings)
-}
-
-#[tauri::command]
-pub async fn list_projects(core: Core<'_>) -> Result<Vec<ProjectInfo>, String> {
-    let core = core.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || core.workspace.list(true))
-        .await
-        .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-pub fn register_project(
-    core: Core,
-    name: String,
-    path: String,
-    environment: String,
-    wsl_distro: Option<String>,
-) -> Result<Project, String> {
-    core.workspace
-        .register(&name, &path, &environment, wsl_distro)
-}
-
-#[tauri::command]
-pub fn unregister_project(core: Core, id: String) -> Result<bool, String> {
-    core.workspace.unregister(&id)
-}
-
-#[tauri::command]
-pub async fn resource_sample(core: Core<'_>) -> Result<ResourceSample, String> {
-    let core = core.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || core.resources.sample(&core.sessions.live_pids()))
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub fn adapters() -> Vec<AdapterInfo> {
-    adapter_catalog()
-}
-
-/// Full quit. Managed sessions are stopped first because they do not survive
-/// the process (no standalone supervisor yet).
-#[tauri::command]
-pub fn quit_app(app: AppHandle, core: Core) {
-    core.sessions.stop_all();
-    app.exit(0);
+pub async fn quit_app(gui: G<'_>, mode: String) -> Result<(), String> {
+    if mode == "all" {
+        shutdown_all(&gui).await?;
+    } else if mode != "gui" {
+        return Err(format!("unknown mode '{mode}'"));
+    }
+    gui.begin_quit();
+    gui.app.exit(0);
+    Ok(())
 }

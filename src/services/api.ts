@@ -3,52 +3,67 @@ import type {
   AdapterInfo,
   AgentDockEvent,
   AppInfo,
+  AppNotification,
   AppSettings,
+  HookStatus,
+  MetricPoint,
   Project,
   ProjectInfo,
   ResourceSample,
   SessionSnapshot,
   SessionSpec,
   ShellOption,
+  SupervisorStatus,
   TransitionRecord,
   WslStatus,
 } from "../types";
 
+/** Every core call goes through the GUI process to the Session Supervisor. */
+export function rpc<T>(method: string, params: Record<string, unknown> = {}): Promise<T> {
+  return invoke<T>("rpc", { method, params });
+}
+
 export const api = {
-  appInfo: () => invoke<AppInfo>("app_info"),
-  wslStatus: () => invoke<WslStatus>("wsl_status"),
-  listShells: () => invoke<ShellOption[]>("list_shells"),
-  createSession: (spec: SessionSpec) => invoke<SessionSnapshot>("create_session", { spec }),
-  listSessions: () => invoke<SessionSnapshot[]>("list_sessions"),
-  getSession: (id: string) => invoke<SessionSnapshot | null>("get_session", { id }),
-  stopSession: (id: string) => invoke<void>("stop_session", { id }),
-  removeSession: (id: string) => invoke<void>("remove_session", { id }),
-  writeInput: (id: string, data: string) => invoke<void>("write_input", { id, data }),
-  resizeSession: (id: string, cols: number, rows: number) => invoke<void>("resize_session", { id, cols, rows }),
+  appInfo: () => rpc<AppInfo>("app_info"),
+  wslStatus: () => rpc<WslStatus>("wsl_status"),
+  listShells: () => rpc<ShellOption[]>("list_shells"),
+  createSession: (spec: SessionSpec) => rpc<SessionSnapshot>("create_session", { spec }),
+  listSessions: () => rpc<SessionSnapshot[]>("list_sessions"),
+  getSession: (id: string) => rpc<SessionSnapshot | null>("get_session", { id }),
+  stopSession: (id: string) => rpc<void>("stop_session", { id }),
+  removeSession: (id: string) => rpc<void>("remove_session", { id }),
+  writeInput: (id: string, data: string) => rpc<void>("write_input", { id, data }),
+  resizeSession: (id: string, cols: number, rows: number) => rpc<void>("resize_session", { id, cols, rows }),
+  /** Returns a key used to detach. */
   attachOutput: (id: string, onChunk: (chunk: string) => void) => {
     const channel = new Channel<string>();
     channel.onmessage = onChunk;
-    return invoke<number>("attach_output", { id, channel });
+    return invoke<string>("attach_output", { id, channel });
   },
-  detachOutput: (id: string, attachId: number) => invoke<void>("detach_output", { id, attachId }),
-  sessionOutputText: (id: string) => invoke<string | null>("session_output_text", { id }),
+  detachOutput: (key: string) => invoke<void>("detach_output", { key }),
+  sessionOutputText: (id: string) => rpc<string | null>("session_output_text", { id }),
+  trainingMetrics: (sessionId: string) => rpc<MetricPoint[]>("training_metrics", { session_id: sessionId }),
   listEvents: (opts: { sessionId?: string; projectId?: string; limit?: number } = {}) =>
-    invoke<AgentDockEvent[]>("list_events", {
-      sessionId: opts.sessionId ?? null,
-      projectId: opts.projectId ?? null,
-      limit: opts.limit ?? 200,
-    }),
-  listTransitions: (sessionId: string) => invoke<TransitionRecord[]>("list_transitions", { sessionId }),
-  ingestEvent: (json: string) => invoke<string>("ingest_event", { json }),
-  getSettings: () => invoke<AppSettings>("get_settings"),
-  saveSettings: (settings: AppSettings) => invoke<AppSettings>("save_settings", { settings }),
-  listProjects: () => invoke<ProjectInfo[]>("list_projects"),
+    rpc<AgentDockEvent[]>("list_events", { session_id: opts.sessionId ?? null, project_id: opts.projectId ?? null, limit: opts.limit ?? 200 }),
+  listTransitions: (sessionId: string) => rpc<TransitionRecord[]>("list_transitions", { session_id: sessionId }),
+  ingestEvent: (json: string) => rpc<string>("ingest_event", { json }),
+  getSettings: () => rpc<AppSettings>("get_settings"),
+  saveSettings: (settings: AppSettings) => rpc<AppSettings>("save_settings", { settings }),
+  listProjects: () => rpc<ProjectInfo[]>("list_projects"),
   registerProject: (name: string, path: string, environment: string, wslDistro: string | null) =>
-    invoke<Project>("register_project", { name, path, environment, wslDistro }),
-  unregisterProject: (id: string) => invoke<boolean>("unregister_project", { id }),
-  resourceSample: () => invoke<ResourceSample>("resource_sample"),
-  adapters: () => invoke<AdapterInfo[]>("adapters"),
-  quitApp: () => invoke<void>("quit_app"),
+    rpc<Project>("register_project", { name, path, environment, wsl_distro: wslDistro }),
+  unregisterProject: (id: string) => rpc<boolean>("unregister_project", { id }),
+  resourceSample: () => rpc<ResourceSample>("resource_sample"),
+  adapters: () => rpc<AdapterInfo[]>("adapters"),
+  listNotifications: (limit = 100) => rpc<AppNotification[]>("list_notifications", { limit }),
+  markNotificationsRead: (ids?: string[]) => rpc<number>("mark_notifications_read", ids ? { ids } : {}),
+  clearNotifications: () => rpc<number>("clear_notifications"),
+  claudeHooksStatus: () => rpc<HookStatus>("claude_hooks_status"),
+  claudeHooksPreview: () => rpc<{ before: unknown; after: unknown; settings_path: string }>("claude_hooks_preview"),
+  claudeHooksInstall: () => rpc<{ backup_path: string | null; changed_events: string[]; status: HookStatus }>("claude_hooks_install", { consent: true }),
+  claudeHooksUninstall: () => rpc<{ backup_path: string | null; changed_events: string[]; status: HookStatus }>("claude_hooks_uninstall"),
+  supervisorStatus: () => invoke<SupervisorStatus>("supervisor_status"),
+  quitApp: (mode: "gui" | "all") => invoke<void>("quit_app", { mode }),
 };
 
 export function errorText(e: unknown): string {

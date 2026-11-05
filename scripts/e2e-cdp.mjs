@@ -63,7 +63,10 @@ async function waitFor(desc, expr, timeout = 30000) {
   check(`wait: ${desc}`, false, "timeout");
   return false;
 }
-const invoke = (cmd, args = {}) => ev(`window.__TAURI_INTERNALS__.invoke(${JSON.stringify(cmd)}, ${JSON.stringify(args)})`);
+// All core calls go through the GUI's generic `rpc` command to the Session Supervisor.
+const invoke = (method, params = {}) =>
+  ev(`window.__TAURI_INTERNALS__.invoke('rpc', ${JSON.stringify({ method, params })})`);
+const tauri = (cmd, args = {}) => ev(`window.__TAURI_INTERNALS__.invoke(${JSON.stringify(cmd)}, ${JSON.stringify(args)})`);
 const nav = (id) => ev(`document.querySelector('[data-nav="${id}"]').click()`);
 // Set a React controlled input/select value.
 const setField = (selector, value) =>
@@ -84,13 +87,16 @@ const stateOf = (id) => invoke("get_session", { id }).then((s) => s?.state);
 await send("Page.enable");
 await send("Runtime.enable");
 await waitFor("app rendered", `!!document.querySelector('[data-page-title]')`);
+await waitFor("supervisor connected", `!!document.querySelector('[data-supervisor="connected"]')`, 30000);
+const sup = await tauri("supervisor_status");
+check("Supervisor: GUI connected to separate supervisor process", sup.connected && sup.pid > 0, JSON.stringify(sup));
 
 // ---------- Phase 0 ----------
 check("GUI: title is Dashboard", (await ev(`document.querySelector('[data-page-title]').textContent`)) === "Dashboard");
 const navs = await ev(`[...document.querySelectorAll('[data-nav]')].map(e => e.dataset.nav).join(',')`);
 check("GUI: sidebar items", navs === "dashboard,projects,sessions,agents,training,system,events,settings", navs);
 const info = await invoke("app_info");
-check("IPC: app_info round trip", info?.name === "AgentDock" && info.event_schema_version === "1.0", JSON.stringify(info));
+check("IPC: app_info round trip (GUI -> supervisor)", info?.name === "AgentDock" && info.event_schema_version === "1.0" && info.supervisor_pid === sup.pid, JSON.stringify(info));
 check("SQLite initialised", info?.db_version === "1");
 await shot("01-dashboard-empty");
 
@@ -99,11 +105,7 @@ for (const p of ["projects", "sessions", "agents", "training", "system", "events
   await sleep(150);
   const ok = await ev(`document.querySelector('[data-page]').dataset.page === '${p}'`);
   check(`GUI: page ${p} renders`, ok);
-  if (p === "agents" || p === "training") {
-    const planned = await ev(`document.body.innerText.includes('개발 예정')`);
-    const buttons = await ev(`document.querySelectorAll('[data-page] button').length`);
-    check(`GUI: ${p} shows 개발 예정 without action buttons`, planned && buttons === 0, `buttons=${buttons}`);
-  }
+  if (p === "agents") check("GUI: agents page shows hooks state", await ev(`!!document.querySelector('[data-hooks-state]')`));
 }
 await nav("system");
 await waitFor("resource sample shown", `!document.querySelector('[data-gauge="CPU (시스템 전체)"]').innerText.includes('—')`, 10000);
@@ -202,7 +204,7 @@ check("Test 7: heavy session completed during UI switching", hs.state === "COMPL
 check("Test 7: GUI responsive (page switch + frame p95 < 1000ms)", p95 < 1000, `switches=${lat.length} p95=${p95}ms max=${lat[lat.length - 1]}ms`);
 
 // ---------- Event storage ----------
-const evs = await invoke("list_events", { sessionId: s1, limit: 50 });
+const evs = await invoke("list_events", { session_id: s1, limit: 50 });
 check("Events stored in SQLite for session", evs.map((e) => e.event_type).reverse().join(",") === "session.started,process.started,process.exited");
 const dup = { ...evs[0] };
 check("Duplicate event ignored on ingest", (await invoke("ingest_event", { json: JSON.stringify(dup) })) === "duplicate");
@@ -226,12 +228,52 @@ const proj = projs.find((p) => p.path === repo);
 check("Project registered with git info", !!proj && !!proj.git?.branch, JSON.stringify(proj?.git));
 const ps = (await invoke("create_session", { spec: { shell: { type: "powershell" }, command: "Write-Output 'in-project'", project_id: proj.id, cwd: repo } })).id;
 await sleep(2500);
-const projEvents = await invoke("list_events", { projectId: proj.id, limit: 20 });
+const projEvents = await invoke("list_events", { project_id: proj.id, limit: 20 });
 check("Project-scoped events", projEvents.length >= 3 && projEvents.every((e) => e.project_id === proj.id));
 await ev(`document.querySelector('[data-project-id="${proj.id}"]').click()`);
 await sleep(400);
 await shot("08-projects");
 check("Project unregister keeps folder", (await invoke("unregister_project", { id: proj.id })) === true);
+
+// ---------- Phase 4: training JSONL (TC-05) ----------
+const script = join(repo, "examples", "train_demo.py");
+const tr = (await invoke("create_session", { spec: { shell: { type: "powershell" }, name: "train-demo-50", command: `& py '${script}' --epochs 50 --delay 0.12`, adapter: "training_jsonl" } })).id;
+await nav("dashboard");
+await waitFor("determinate ring with real %", `document.querySelector('[data-session-id="${tr}"] [data-ring]')?.dataset.ring === 'determinate'`, 30000);
+const pctText = await ev(`document.querySelector('[data-session-id="${tr}"] [data-ring]').innerText`);
+check("TC-05: determinate ring shows real progress", /[0-9]+%/.test(pctText), pctText);
+await shot("11-dashboard-training");
+await nav("training");
+await waitFor("training chart", `document.querySelectorAll('[data-chart="loss"] polyline').length >= 1`, 30000);
+await shot("12-training-running");
+await waitFor("training completed", `(async () => (await window.__TAURI_INTERNALS__.invoke('rpc', {method:'get_session', params:{id:'${tr}'}})).state === 'COMPLETED')()`, 60000);
+const trs = await invoke("get_session", { id: tr });
+const hist = await invoke("training_metrics", { session_id: tr });
+check("TC-05: 50 epochs tracked, progress 100%, loss decreasing", trs.progress === 1 && hist.length === 50 && hist[0].loss > hist[49].loss, `progress=${trs.progress} points=${hist.length}`);
+await sleep(2500);
+await shot("13-training-done");
+
+// ---------- Phase 3: Codex JSONL (TC-04, recorded fixture) ----------
+const fx = join(repo, "src-tauri", "tests", "fixtures", "codex-exec.jsonl");
+const cx = (await invoke("create_session", { spec: { shell: { type: "powershell" }, name: "codex-fixture", command: `Get-Content -Encoding UTF8 '${fx}'`, adapter: "codex_jsonl" } })).id;
+await waitFor("codex done", `(async () => !(await window.__TAURI_INTERNALS__.invoke('rpc', {method:'get_session', params:{id:'${cx}'}})).live)()`, 30000);
+const cxs = await invoke("get_session", { id: cx });
+check("TC-04: Codex JSONL parsed (tools, plan, no fake %)", cxs.tool_calls === 3 && cxs.plan?.total === 2 && cxs.progress === null, JSON.stringify({ tools: cxs.tool_calls, plan: cxs.plan }));
+await nav("agents");
+await waitFor("codex in agents list", `!!document.querySelector('[data-agent-list] [data-session-id="${cx}"]')`);
+await ev(`document.querySelector('[data-agent-list] [data-session-id="${cx}"]').click()`);
+await waitFor("codex timeline", `document.querySelector('[data-agent-timeline="${cx}"]')?.innerText.includes('agent.tool.completed')`);
+await shot("14-agents-codex");
+
+// ---------- Notifications ----------
+await nav("dashboard");
+await waitFor("unread notifications", `Number(document.querySelector('[data-unread]')?.dataset.unread ?? 0) > 0`, 15000);
+await ev(`document.querySelector('[data-action="notifications"]').click()`);
+await sleep(300);
+const notesText = await ev(`document.querySelector('[data-notification-list]').innerText`);
+check("Notifications: failure + completion listed in-app", notesText.includes("작업 실패") && notesText.includes("작업 완료"), notesText.slice(0, 120));
+await shot("15-notifications");
+await ev(`document.querySelector('[data-action="notifications"]').click()`);
 
 await nav("events");
 await sleep(400);

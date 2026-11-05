@@ -1,13 +1,22 @@
-//! ProcessManager + PTY abstraction.
+//! ProcessManager + I/O abstraction.
 //!
-//! `PtyBackend` hides the OS specific pseudo terminal (ConPTY on Windows,
-//! POSIX PTY on Linux/macOS — both provided by `portable-pty`). Everything
-//! above this layer is OS independent.
+//! Two I/O modes:
+//! * **PTY** (`NativePtyBackend`): ConPTY on Windows, POSIX PTY elsewhere
+//!   (`portable-pty`). Interactive terminals.
+//! * **Pipe** (`spawn_piped`): plain stdin/stdout/stderr pipes. Used for
+//!   structured producers (Codex `exec --json`, training JSONL) because a
+//!   pseudo console re-renders long lines and can corrupt JSON. stdout is
+//!   delivered as whole lines so line adapters never see split records.
+//!
+//! Both modes deliver output as `OutputMsg` on a channel; everything above
+//! this layer is OS and mode independent.
 
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::sync::Mutex;
+use std::thread;
 
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use thiserror::Error;
@@ -30,12 +39,31 @@ pub struct SpawnRequest {
     pub env: Vec<(String, String)>,
     pub cols: u16,
     pub rows: u16,
+    /// Use plain pipes instead of a pseudo terminal.
+    pub pipe: bool,
 }
 
-/// Owned handles of a process running inside a PTY.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stream {
+    /// Terminal stream (PTY mode).
+    Pty,
+    /// stdout in pipe mode — always one complete line (incl. trailing newline) per message.
+    Stdout,
+    /// stderr in pipe mode — raw chunks.
+    Stderr,
+}
+
+#[derive(Debug)]
+pub struct OutputMsg {
+    pub stream: Stream,
+    pub data: Vec<u8>,
+}
+
+/// Owned handles of a spawned process.
 pub struct PtyProcess {
     pub pid: Option<u32>,
-    pub reader: Box<dyn Read + Send>,
+    /// Disconnects when all output streams reached EOF.
+    pub output: mpsc::Receiver<OutputMsg>,
     pub writer: Box<dyn Write + Send>,
     pub master: PtyMaster,
     pub child: Box<dyn ChildWaiter>,
@@ -53,11 +81,18 @@ pub trait Killer: Send + Sync {
 
 /// Master side of the PTY: resize + close. Closing the master makes the
 /// reader return EOF (required on Windows/ConPTY after the child exits).
+/// In pipe mode it is empty and both operations are no-ops.
 pub struct PtyMaster {
     inner: Mutex<Option<Box<dyn MasterPty + Send>>>,
 }
 
 impl PtyMaster {
+    pub fn none() -> Self {
+        Self {
+            inner: Mutex::new(None),
+        }
+    }
+
     pub fn resize(&self, cols: u16, rows: u16) -> Result<(), ProcessError> {
         let guard = self.inner.lock().unwrap();
         match guard.as_ref() {
@@ -114,7 +149,7 @@ impl Killer for PortableKiller {
 
 /// Terminate a process and all of its descendants.
 #[cfg(windows)]
-fn kill_tree(pid: u32) {
+pub fn kill_tree(pid: u32) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let _ = Command::new("taskkill")
@@ -124,10 +159,12 @@ fn kill_tree(pid: u32) {
 }
 
 #[cfg(not(windows))]
-fn kill_tree(pid: u32) {
-    // Children inherit the PTY session; signalling the process group covers them.
+pub fn kill_tree(pid: u32) {
     let _ = Command::new("kill")
         .args(["-TERM", &format!("-{pid}")])
+        .output();
+    let _ = Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
         .output();
 }
 
@@ -161,7 +198,7 @@ impl PtyBackend for NativePtyBackend {
         drop(pair.slave);
         let pid = child.process_id();
         let killer = child.clone_killer();
-        let reader = pair
+        let mut reader = pair
             .master
             .try_clone_reader()
             .map_err(|e| ProcessError::Pty(e.to_string()))?;
@@ -169,9 +206,32 @@ impl PtyBackend for NativePtyBackend {
             .master
             .take_writer()
             .map_err(|e| ProcessError::Pty(e.to_string()))?;
+        let (tx, rx) = mpsc::channel();
+        thread::Builder::new()
+            .name("pty-read".into())
+            .spawn(move || {
+                let mut buf = [0u8; 16 * 1024];
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if tx
+                                .send(OutputMsg {
+                                    stream: Stream::Pty,
+                                    data: buf[..n].to_vec(),
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+            })
+            .map_err(|e| ProcessError::Io(e.to_string()))?;
         Ok(PtyProcess {
             pid,
-            reader,
+            output: rx,
             writer,
             master: PtyMaster {
                 inner: Mutex::new(Some(pair.master)),
@@ -183,6 +243,117 @@ impl PtyBackend for NativePtyBackend {
             }),
         })
     }
+}
+
+struct StdChild(std::process::Child);
+
+impl ChildWaiter for StdChild {
+    fn wait(&mut self) -> Result<Option<i64>, ProcessError> {
+        let st = self.0.wait().map_err(|e| ProcessError::Io(e.to_string()))?;
+        Ok(st.code().map(|c| c as i64))
+    }
+}
+
+struct PidKiller(u32);
+
+impl Killer for PidKiller {
+    fn kill(&self) -> Result<(), ProcessError> {
+        kill_tree(self.0);
+        Ok(())
+    }
+}
+
+/// Max bytes of a single stdout line before it is force-flushed.
+const MAX_LINE: usize = 1024 * 1024;
+
+/// Spawn with plain pipes (no pseudo terminal).
+pub fn spawn_piped(req: &SpawnRequest) -> Result<PtyProcess, ProcessError> {
+    let mut cmd = Command::new(&req.program);
+    cmd.args(&req.args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(cwd) = &req.cwd {
+        cmd.current_dir(cwd);
+    }
+    for (k, v) in &req.env {
+        cmd.env(k, v);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let mut child = cmd.spawn().map_err(|e| ProcessError::Spawn {
+        program: req.program.clone(),
+        message: e.to_string(),
+    })?;
+    let pid = child.id();
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+    let stdin = child.stdin.take().expect("piped stdin");
+    let (tx, rx) = mpsc::channel();
+
+    let tx_out = tx.clone();
+    thread::Builder::new()
+        .name("pipe-stdout".into())
+        .spawn(move || {
+            let mut r = BufReader::new(stdout);
+            let mut line = Vec::new();
+            loop {
+                line.clear();
+                // read_until with a cap: never buffer an unbounded line.
+                let n = match (&mut r).take(MAX_LINE as u64).read_until(b'\n', &mut line) {
+                    Ok(n) => n,
+                    Err(_) => break,
+                };
+                if n == 0 {
+                    break;
+                }
+                if tx_out
+                    .send(OutputMsg {
+                        stream: Stream::Stdout,
+                        data: std::mem::take(&mut line),
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .map_err(|e| ProcessError::Io(e.to_string()))?;
+    thread::Builder::new()
+        .name("pipe-stderr".into())
+        .spawn(move || {
+            let mut r = stderr;
+            let mut buf = [0u8; 8 * 1024];
+            loop {
+                match r.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if tx
+                            .send(OutputMsg {
+                                stream: Stream::Stderr,
+                                data: buf[..n].to_vec(),
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+        .map_err(|e| ProcessError::Io(e.to_string()))?;
+
+    Ok(PtyProcess {
+        pid: Some(pid),
+        output: rx,
+        writer: Box::new(stdin),
+        master: PtyMaster::none(),
+        child: Box::new(StdChild(child)),
+        killer: Box::new(PidKiller(pid)),
+    })
 }
 
 /// Thin façade so higher layers never touch the backend directly and the
@@ -201,7 +372,11 @@ impl ProcessManager {
     }
 
     pub fn spawn(&self, req: &SpawnRequest) -> Result<PtyProcess, ProcessError> {
-        self.backend.spawn(req)
+        if req.pipe {
+            spawn_piped(req)
+        } else {
+            self.backend.spawn(req)
+        }
     }
 }
 
@@ -220,9 +395,8 @@ pub fn program_on_path(name: &str) -> bool {
         vec![String::new()]
     };
     std::env::split_paths(&paths).any(|dir| {
-        exts.iter().any(|ext| {
-            let p = dir.join(format!("{name}{ext}"));
-            p.is_file()
-        }) || dir.join(name).is_file()
+        exts.iter()
+            .any(|ext| dir.join(format!("{name}{ext}")).is_file())
+            || dir.join(name).is_file()
     })
 }

@@ -14,3 +14,10 @@
 * **Git**: read-only (`rev-parse`, `status --porcelain`). No reset/checkout/merge. Unregistering a
   project never deletes files.
 * **Stop**: user-initiated only; kills the session's process tree.
+* **Supervisor RPC**: listens on 127.0.0.1 only, random port, 64-hex-char random token per start stored in
+  `supervisor.json` inside the user's AppData; unauthenticated connections are closed; token compared in
+  constant time. `attach_output`/`detach_output`/`shutdown` are not reachable through the GUI's generic
+  `rpc` command; `shutdown` refuses while sessions run unless `stop_sessions` is set.
+* **Claude Code hooks**: installed only after explicit consent (`consent: true` is enforced in the core),
+  merge-only with backup, observation-only forwarder (no output, exit 0). Prompts and tool inputs are
+  stored only as masked, truncated summaries.

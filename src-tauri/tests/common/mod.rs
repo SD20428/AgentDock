@@ -46,6 +46,7 @@ pub fn spec(shell: ShellKind, command: &str) -> SessionSpec {
         project_id: None,
         cols: Some(120),
         rows: Some(30),
+        ..Default::default()
     }
 }
 

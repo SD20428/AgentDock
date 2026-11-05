@@ -37,6 +37,7 @@ impl Confidence {
 pub mod types {
     pub const SESSION_STARTED: &str = "session.started";
     pub const SESSION_STOPPED: &str = "session.stopped";
+    pub const SESSION_COMPLETED: &str = "session.completed";
     pub const SESSION_FAILED: &str = "session.failed";
     pub const SESSION_WAITING_INPUT: &str = "session.waiting_input";
     pub const SESSION_WAITING_APPROVAL: &str = "session.waiting_approval";

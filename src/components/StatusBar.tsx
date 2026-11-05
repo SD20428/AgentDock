@@ -15,13 +15,15 @@ function Stat({ label, value, sub, tone = "text-slate-100", testId }: { label: s
 export function StatusBar() {
   const { sessions, resource, recentAlerts } = useApp();
   const running = sessions.filter((s) => s.live).length;
+  const liveAgents = sessions.filter((s) => s.live && (s.agent === "claude_code" || s.agent === "codex"));
+  const subs = liveAgents.reduce((n, s) => n + s.subagents.filter((a) => a.state === "RUNNING").length, 0);
   const attention = sessions.filter(needsAttention).length;
   const failed = sessions.filter((s) => s.state === "FAILED").length;
   const memPct = resource && resource.memory_total_bytes > 0 ? (resource.memory_used_bytes / resource.memory_total_bytes) * 100 : null;
   return (
     <div className="flex flex-wrap gap-3">
       <Stat testId="running" label="실행 중 세션" value={String(running)} sub={`전체 ${sessions.length}개`} tone={running ? "text-sky-300" : "text-slate-100"} />
-      <Stat testId="agents" label="실행 중 AI 에이전트" value="—" sub="Agent 연동 개발 예정 (Phase 3)" tone="text-slate-500" />
+      <Stat testId="agents" label="실행 중 AI 에이전트" value={String(liveAgents.length)} sub={`서브에이전트 실행 ${subs}개 · 이벤트 기준`} tone={liveAgents.length ? "text-orange-300" : "text-slate-100"} />
       <Stat testId="attention" label="사용자 개입 필요" value={String(attention)} sub="명시적 이벤트 기준" tone={attention ? "text-amber-300" : "text-slate-100"} />
       <Stat
         testId="cpu"

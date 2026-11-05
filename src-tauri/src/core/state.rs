@@ -271,6 +271,23 @@ impl StateEngine {
                 conf,
                 ev.payload_str("reason").unwrap_or("stopped").to_string(),
             )),
+            types::SESSION_COMPLETED => Some((
+                SessionState::Completed,
+                conf,
+                format!(
+                    "session ended ({})",
+                    ev.payload_str("reason").unwrap_or("completed")
+                ),
+            )),
+            types::TRAINING_FAILED => Some((
+                SessionState::Failed,
+                conf,
+                format!(
+                    "training failed: {}",
+                    ev.payload_str("error")
+                        .unwrap_or("reported by training log")
+                ),
+            )),
             types::SESSION_FAILED => Some((
                 SessionState::Failed,
                 conf,

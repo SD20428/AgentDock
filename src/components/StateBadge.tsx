@@ -33,8 +33,8 @@ export function ConfidenceTag({ confidence }: { confidence: Confidence }) {
         ? "text-amber-300 ring-amber-600/40"
         : "text-slate-400 ring-slate-600";
   return (
-    <span className={`rounded px-1.5 py-0.5 text-[10px] ring-1 ring-inset ${cls}`} title="observed=실제 확인 / inferred=규칙 기반 추정 / unknown=정보 부족">
-      {confidence}
+    <span className={`rounded px-1.5 py-0.5 text-[10px] ring-1 ring-inset ${cls}`} title={`판단 근거: ${confidence} (observed=실제 확인 / inferred=규칙 기반 추정 / unknown=정보 부족)`} data-confidence={confidence}>
+      {CONFIDENCE_LABEL[confidence]}
     </span>
   );
 }

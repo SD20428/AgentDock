@@ -1,5 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { ProgressRing } from "../components/ProgressRing";
+import { AgentTimeline, SubagentTree, TrainingPanel } from "../components/AgentViews";
 import { ShellIcon } from "../components/ShellIcon";
 import { ConfidenceTag, StateBadge } from "../components/StateBadge";
 import { useNow } from "../hooks/useNow";
@@ -32,7 +33,7 @@ export function Sessions() {
             <ProgressRing session={s} size={28} />
             <div className="min-w-0 flex-1">
               <div className="flex items-center gap-1.5">
-                <ShellIcon shell={s.shell} />
+                <ShellIcon shell={s.shell} agent={s.agent} />
                 <span className="truncate text-sm text-slate-200">{s.name}</span>
               </div>
               <div className="text-[11px] text-slate-500">
@@ -52,7 +53,8 @@ export function Sessions() {
 function SessionDetail({ s }: { s: SessionSnapshot }) {
   const { resource, dropSession, navigate } = useApp();
   const now = useNow(1000);
-  const [showTerminal, setShowTerminal] = useState(s.live);
+  const observed = s.kind === "observed";
+  const [showTerminal, setShowTerminal] = useState(s.live && !observed && !s.agent);
   const [events, setEvents] = useState<AgentDockEvent[]>([]);
   const [transitions, setTransitions] = useState<TransitionRecord[]>([]);
   const [error, setError] = useState<string | null>(null);
@@ -62,7 +64,7 @@ function SessionDetail({ s }: { s: SessionSnapshot }) {
     api.listEvents({ sessionId: s.id, limit: 100 }).then(setEvents).catch(() => {});
     api.listTransitions(s.id).then(setTransitions).catch(() => {});
   }, [s.id]);
-  useEffect(reload, [reload, s.state, s.live]);
+  useEffect(reload, [reload, s.state, s.live, s.last_event_at]);
 
   const stop = async () => {
     setError(null);
@@ -88,6 +90,7 @@ function SessionDetail({ s }: { s: SessionSnapshot }) {
     ["터미널", s.shell_label],
     ["명령", s.command ? <code className="break-all text-slate-200">{s.command}</code> : "대화형 셸"],
     ["작업 폴더", s.cwd ?? "—"],
+    ["모니터링", observed ? `이벤트 (${s.adapter ?? "external"})` : `${s.io_mode === "pipe" ? "파이프" : "PTY"}${s.adapter ? ` + ${s.adapter}` : ""}${s.adapter_errors ? ` · 파싱 오류 ${s.adapter_errors}줄` : ""}`],
     ["PID", s.pid ?? "—"],
     ["시작", formatDateTime(s.started_at ?? s.created_at)],
     ["종료", formatDateTime(s.ended_at)],
@@ -104,7 +107,7 @@ function SessionDetail({ s }: { s: SessionSnapshot }) {
         <ProgressRing session={s} size={56} />
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
-            <ShellIcon shell={s.shell} />
+            <ShellIcon shell={s.shell} agent={s.agent} />
             <h2 className="truncate text-lg font-semibold text-slate-100">{s.name}</h2>
           </div>
           <div className="mt-1 flex flex-wrap items-center gap-2 text-sm text-slate-400">
@@ -115,15 +118,17 @@ function SessionDetail({ s }: { s: SessionSnapshot }) {
           {s.error && <div className="mt-1 text-sm text-rose-300">{s.error}</div>}
         </div>
         <div className="flex shrink-0 gap-2">
-          <button
-            type="button"
-            data-action="toggle-terminal"
-            onClick={() => setShowTerminal((v) => !v)}
-            className="rounded-md border border-slate-700 px-3 py-1.5 text-sm text-slate-200 hover:bg-slate-800"
-          >
-            {showTerminal ? "터미널 숨기기" : "터미널 표시"}
-          </button>
-          {s.live ? (
+          {!observed && (
+            <button
+              type="button"
+              data-action="toggle-terminal"
+              onClick={() => setShowTerminal((v) => !v)}
+              className="rounded-md border border-slate-700 px-3 py-1.5 text-sm text-slate-200 hover:bg-slate-800"
+            >
+              {showTerminal ? "터미널 숨기기" : "터미널 표시"}
+            </button>
+          )}
+          {s.live && !observed ? (
             <button type="button" data-action="stop" onClick={stop} className="rounded-md bg-rose-700 px-3 py-1.5 text-sm text-white hover:bg-rose-600">
               중지
             </button>
@@ -170,10 +175,23 @@ function SessionDetail({ s }: { s: SessionSnapshot }) {
             </ol>
           </div>
         </div>
-        {showTerminal ? (
+        {showTerminal && !observed ? (
           <Suspense fallback={<div className="text-sm text-slate-500">터미널 로딩 중…</div>}>
-            <TerminalView sessionId={s.id} live={s.live} />
+            <TerminalView sessionId={s.id} live={s.live} ioMode={s.io_mode} />
           </Suspense>
+        ) : observed || s.agent ? (
+          <div className="flex min-h-0 flex-col gap-3 overflow-y-auto rounded-xl border border-slate-800 bg-slate-900 p-4" data-agent-panel>
+            {observed && <div className="text-xs text-amber-300/90">Observed Session — 외부 프로그램을 이벤트로만 관찰합니다. 터미널 출력·입력은 제공되지 않습니다 (읽기 전용).</div>}
+            {s.training && <TrainingPanel s={s} />}
+            {s.agent !== "training" && (
+              <>
+                <h3 className="text-sm font-semibold text-slate-300">서브에이전트</h3>
+                <SubagentTree s={s} />
+                <h3 className="text-sm font-semibold text-slate-300">에이전트 활동</h3>
+                <AgentTimeline s={s} />
+              </>
+            )}
+          </div>
         ) : (
           <div className="rounded-xl border border-dashed border-slate-800 p-4 text-sm text-slate-500" data-terminal-hidden>
             터미널 화면이 숨겨져 있습니다. 프로세스와 출력 수집은 계속 진행되며 상태는 위에서 실시간으로 갱신됩니다.

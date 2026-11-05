@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::core::event::{AgentDockEvent, Confidence};
+use crate::core::notify::Notification;
 use crate::core::session::SessionSnapshot;
 use crate::core::state::{SessionState, Transition};
 
@@ -101,6 +102,16 @@ CREATE TABLE IF NOT EXISTS projects (
     created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS notifications (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL,
+    session_id TEXT,
+    created_at TEXT NOT NULL,
+    read INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_notifications_time ON notifications(created_at);
 CREATE TABLE IF NOT EXISTS output_tails (
     session_id TEXT PRIMARY KEY,
     text TEXT NOT NULL,
@@ -247,6 +258,18 @@ impl StorageManager {
             .collect())
     }
 
+    pub fn get_session(&self, id: &str) -> Result<Option<SessionSnapshot>> {
+        let c = self.conn.lock().unwrap();
+        let data: Option<String> = c
+            .query_row(
+                "SELECT data FROM sessions WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(data.and_then(|d| serde_json::from_str(&d).ok()))
+    }
+
     pub fn delete_session(&self, id: &str) -> Result<()> {
         let c = self.conn.lock().unwrap();
         c.execute("DELETE FROM sessions WHERE id = ?1", params![id])?;
@@ -342,6 +365,76 @@ impl StorageManager {
         Ok(c.execute(
             "DELETE FROM events WHERE julianday(timestamp) < julianday(?1)",
             params![cutoff],
+        )?)
+    }
+
+    // ---- notifications ----
+
+    pub fn insert_notification(&self, n: &Notification) -> Result<()> {
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "INSERT OR IGNORE INTO notifications(id, kind, title, body, session_id, created_at, read) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![n.id, n.kind, n.title, n.body, n.session_id, n.created_at, n.read as i64],
+        )?;
+        // Bounded history.
+        c.execute(
+            "DELETE FROM notifications WHERE id NOT IN (SELECT id FROM notifications ORDER BY created_at DESC LIMIT 1000)",
+            [],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_notifications(&self, limit: u32) -> Result<Vec<Notification>> {
+        let c = self.conn.lock().unwrap();
+        let mut stmt = c.prepare(
+            "SELECT id, kind, title, body, session_id, created_at, read FROM notifications ORDER BY created_at DESC LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![limit], |r| {
+                Ok(Notification {
+                    id: r.get(0)?,
+                    kind: r.get(1)?,
+                    title: r.get(2)?,
+                    body: r.get(3)?,
+                    session_id: r.get(4)?,
+                    created_at: r.get(5)?,
+                    read: r.get::<_, i64>(6)? != 0,
+                    toast: false,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Mark the given notifications (or all when `ids` is None) as read.
+    pub fn mark_notifications_read(&self, ids: Option<&[String]>) -> Result<usize> {
+        let c = self.conn.lock().unwrap();
+        Ok(match ids {
+            None => c.execute("UPDATE notifications SET read = 1 WHERE read = 0", [])?,
+            Some(ids) => {
+                let mut n = 0;
+                for id in ids {
+                    n += c.execute(
+                        "UPDATE notifications SET read = 1 WHERE id = ?1",
+                        params![id],
+                    )?;
+                }
+                n
+            }
+        })
+    }
+
+    pub fn clear_notifications(&self) -> Result<usize> {
+        let c = self.conn.lock().unwrap();
+        Ok(c.execute("DELETE FROM notifications", [])?)
+    }
+
+    /// Delete events of one session or all events (log deletion, PRD 8.3).
+    pub fn delete_events(&self, session_id: Option<&str>) -> Result<usize> {
+        let c = self.conn.lock().unwrap();
+        Ok(c.execute(
+            "DELETE FROM events WHERE (?1 IS NULL OR session_id = ?1)",
+            params![session_id],
         )?)
     }
 

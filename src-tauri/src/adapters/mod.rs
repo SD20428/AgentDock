@@ -7,7 +7,11 @@
 //!   `SessionManager::ingest_event`, so the SessionManager never needs to
 //!   change when a new adapter is added.
 
+pub mod claude;
+pub mod claude_install;
+pub mod codex;
 pub mod shell;
+pub mod training;
 
 use serde::Serialize;
 
@@ -37,6 +41,16 @@ pub struct IngestContext {
     pub session_id: String,
 }
 
+/// Line adapter selected for a managed session (`SessionSpec::adapter`).
+pub fn line_adapter(id: &str) -> Option<Box<dyn IngestAdapter>> {
+    match id {
+        "codex_jsonl" => Some(Box::new(codex::CodexJsonlAdapter)),
+        "training_jsonl" => Some(Box::new(training::TrainingJsonlAdapter)),
+        "agentdock_jsonl" => Some(Box::new(AgentDockJsonlAdapter)),
+        _ => None,
+    }
+}
+
 /// Passthrough adapter for producers that already emit AgentDock Event v1
 /// JSONL (e.g. the Python prototype or an instrumented training script).
 pub struct AgentDockJsonlAdapter;
@@ -62,69 +76,25 @@ impl IngestAdapter for AgentDockJsonlAdapter {
 }
 
 pub fn adapter_catalog() -> Vec<AdapterInfo> {
+    let a = |id, name, planned_events| AdapterInfo {
+        id,
+        name,
+        status: "available",
+        planned_events,
+    };
     vec![
-        AdapterInfo {
-            id: "powershell",
-            name: "PowerShell",
-            status: "available",
-            planned_events: vec![],
-        },
-        AdapterInfo {
-            id: "cmd",
-            name: "CMD",
-            status: "available",
-            planned_events: vec![],
-        },
-        AdapterInfo {
-            id: "wsl",
-            name: "WSL",
-            status: "available",
-            planned_events: vec![],
-        },
-        AdapterInfo {
-            id: "agentdock_jsonl",
-            name: "AgentDock Event JSONL",
-            status: "available",
-            planned_events: vec![],
-        },
-        AdapterInfo {
-            id: "claude_code",
-            name: "Claude Code Hooks",
-            status: "planned",
-            planned_events: vec![
-                "SessionStart",
-                "SessionEnd",
-                "PreToolUse",
-                "PostToolUse",
-                "PostToolUseFailure",
-                "Stop",
-                "Notification",
-                "SubagentStart",
-                "SubagentStop",
-            ],
-        },
-        AdapterInfo {
-            id: "codex_cli",
-            name: "Codex CLI (exec --json)",
-            status: "planned",
-            planned_events: vec![
-                "JSONL 이벤트 수집",
-                "명령 실행 감지",
-                "작업 종료 감지",
-                "오류 및 결과 기록",
-            ],
-        },
-        AdapterInfo {
-            id: "training",
-            name: "Training (JSONL / CSV / TensorBoard)",
-            status: "planned",
-            planned_events: vec![
-                "training.started",
-                "training.progress (epoch/step, loss, accuracy)",
-                "training.completed",
-                "training.failed",
-            ],
-        },
+        a("powershell", "PowerShell", vec![]),
+        a("cmd", "CMD", vec![]),
+        a("wsl", "WSL", vec![]),
+        a("agentdock_jsonl", "AgentDock Event JSONL", vec![]),
+        a(
+            "claude_code",
+            "Claude Code Hooks",
+            vec!["SessionStart", "SessionEnd", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure", "Stop", "Notification", "SubagentStart", "SubagentStop"],
+        ),
+        a("codex_jsonl", "Codex CLI (exec --json)", vec!["thread.started", "turn.*", "item.* (command_execution, file_change, mcp_tool_call, web_search, todo_list, agent_message)"]),
+        a("training_jsonl", "Training JSONL", vec!["training.started", "training.progress", "training.completed", "training.failed"]),
+        AdapterInfo { id: "training_csv", name: "Training CSV / TensorBoard", status: "planned", planned_events: vec!["CSV 로그", "TensorBoard 이벤트 로그"] },
     ]
 }
 

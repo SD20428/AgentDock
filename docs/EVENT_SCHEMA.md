@@ -31,7 +31,11 @@ From the PRD (§6.1): `session.started|stopped|failed`, `process.started|exited`
 `resource.sample|warning`, `monitor.disconnected|reconnected`.
 
 v1 additions (proposed, needed to express PRD states explicitly):
-`session.waiting_input`, `session.waiting_approval`.
+`session.waiting_input`, `session.waiting_approval`, `session.completed` (an observed session ended normally).
+
+Informational types (stored, no state change): `agent.message`, `agent.plan`, `agent.error`,
+`agent.notification`, `agent.compact`, `agent.hook`, `agent.codex.*`. Sources added: `claude_hook`,
+`codex_jsonl`, `training_jsonl`. Adapter mappings: [INTEGRATIONS.md](INTEGRATIONS.md).
 
 Unknown event types are **stored** but never change session state.
 
@@ -50,7 +54,9 @@ Unknown event types are **stored** but never change session state.
 
 | Event | State | Notes |
 |---|---|---|
-| `session.started` | STARTING | |
+| `session.started` | STARTING | a finished *observed* session restarts its lifecycle |
+| `session.completed` | COMPLETED | |
+| `training.failed` | FAILED | explicit report from the training log |
 | `process.started` | RUNNING | process confirmed alive — not "goal progressing" |
 | `process.exited` code 0 | COMPLETED | process exit ≠ user goal achieved |
 | `process.exited` code ≠ 0 | FAILED | |

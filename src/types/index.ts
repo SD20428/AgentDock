@@ -37,7 +37,8 @@ export type ShellKind =
   | { type: "pwsh" }
   | { type: "cmd" }
   | { type: "wsl"; distro: string | null }
-  | { type: "posix" };
+  | { type: "posix" }
+  | { type: "external"; label: string };
 
 export interface ShellOption {
   shell: ShellKind;
@@ -70,6 +71,98 @@ export interface SessionSnapshot {
   error: string | null;
   output_bytes: number;
   live: boolean;
+  agent: string | null;
+  parent_session_id: string | null;
+  subagents: SubagentInfo[];
+  training: TrainingInfo | null;
+  plan: { done: number; total: number } | null;
+  tool_calls: number;
+  last_event_at: string | null;
+  io_mode: "pty" | "pipe" | "none";
+  adapter: string | null;
+  adapter_errors: number;
+}
+
+export interface SubagentInfo {
+  agent_id: string;
+  agent_type: string | null;
+  started_at: string;
+  ended_at: string | null;
+  state: "RUNNING" | "COMPLETED" | "UNKNOWN";
+  last_activity: string | null;
+  tool_calls: number;
+}
+
+export interface TrainingInfo {
+  status: string;
+  epoch: number | null;
+  total_epochs: number | null;
+  step: number | null;
+  total_steps: number | null;
+  loss: number | null;
+  val_loss: number | null;
+  accuracy: number | null;
+  val_accuracy: number | null;
+  started_at: string | null;
+  updated_at: string | null;
+  eta_secs: number | null;
+  error: string | null;
+}
+
+export interface MetricPoint {
+  t: string;
+  elapsed_secs: number;
+  epoch: number | null;
+  step: number | null;
+  progress: number | null;
+  loss: number | null;
+  val_loss: number | null;
+  accuracy: number | null;
+  val_accuracy: number | null;
+}
+
+export interface AppNotification {
+  id: string;
+  kind: string;
+  title: string;
+  body: string;
+  session_id: string | null;
+  created_at: string;
+  read: boolean;
+  toast: boolean;
+}
+
+export interface SupervisorStatus {
+  connected: boolean;
+  pid: number | null;
+  port: number | null;
+  version: string | null;
+  error: string | null;
+  connections: number;
+}
+
+export interface HookStatus {
+  settings_path: string;
+  settings_exists: boolean;
+  command: string;
+  installed_events: string[];
+  missing_events: string[];
+  outdated: boolean;
+  error: string | null;
+}
+
+export interface NotificationSettings {
+  completed: boolean;
+  failed: boolean;
+  waiting_approval: boolean;
+  waiting_input: boolean;
+  stalled: boolean;
+  resource: boolean;
+  disconnected: boolean;
+  workspace_conflict: boolean;
+  os_toast: boolean;
+  stall_after_secs: number;
+  cooldown_secs: number;
 }
 
 export interface SessionSpec {
@@ -80,6 +173,9 @@ export interface SessionSpec {
   project_id?: string | null;
   cols?: number;
   rows?: number;
+  io_mode?: "pty" | "pipe" | null;
+  adapter?: "codex_jsonl" | "training_jsonl" | "agentdock_jsonl" | null;
+  jsonl_file?: string | null;
 }
 
 export interface Transition {
@@ -160,6 +256,7 @@ export interface AppSettings {
   idle_after_secs: number;
   persist_output_tail: boolean;
   retention_days: number;
+  notifications: NotificationSettings;
 }
 
 export interface AppInfo {
@@ -171,6 +268,8 @@ export interface AppInfo {
   event_schema_version: string;
   running_sessions: number;
   sessions_survive_quit: boolean;
+  supervisor_pid: number;
+  data_dir: string;
 }
 
 export interface AdapterInfo {

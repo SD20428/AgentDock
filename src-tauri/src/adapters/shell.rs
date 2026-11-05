@@ -12,10 +12,11 @@ use crate::core::process::{program_on_path, SpawnRequest};
 
 pub const MAX_COMMAND_LEN: usize = 8 * 1024;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ShellKind {
     /// Windows PowerShell 5.x (powershell.exe)
+    #[default]
     Powershell,
     /// PowerShell 7+ (pwsh)
     Pwsh,
@@ -25,6 +26,8 @@ pub enum ShellKind {
     Wsl { distro: Option<String> },
     /// POSIX shell on Linux/macOS hosts
     Posix,
+    /// A program AgentDock does not start itself (observed sessions, e.g. Claude Code).
+    External { label: String },
 }
 
 impl ShellKind {
@@ -36,6 +39,7 @@ impl ShellKind {
             ShellKind::Wsl { distro: Some(d) } => format!("WSL · {d}"),
             ShellKind::Wsl { distro: None } => "WSL".into(),
             ShellKind::Posix => "Shell".into(),
+            ShellKind::External { label } => label.clone(),
         }
     }
 }
@@ -77,6 +81,7 @@ pub fn build_spawn(
     cwd: Option<&str>,
     cols: u16,
     rows: u16,
+    pipe: bool,
 ) -> Result<SpawnRequest, String> {
     let command = command.map(str::trim).filter(|c| !c.is_empty());
     if let Some(c) = command {
@@ -94,14 +99,24 @@ pub fn build_spawn(
             let mut args = vec!["-NoLogo".to_string(), "-NoProfile".to_string()];
             if let Some(c) = command {
                 args.push("-Command".into());
-                args.push(c.to_string());
+                // Pipes use the OEM code page by default; force UTF-8 output.
+                args.push(if pipe {
+                    format!("[Console]::OutputEncoding = [Text.Encoding]::UTF8; {c}")
+                } else {
+                    c.to_string()
+                });
             }
             (program.into(), args, cwd.map(PathBuf::from))
         }
         ShellKind::Cmd => {
             let mut args = vec!["/D".to_string()];
             if let Some(c) = command {
-                args.extend(["/S".into(), "/C".into(), c.to_string()]);
+                let c = if pipe {
+                    format!("chcp 65001 >nul & {c}")
+                } else {
+                    c.to_string()
+                };
+                args.extend(["/S".into(), "/C".into(), c]);
             }
             ("cmd.exe".into(), args, cwd.map(PathBuf::from))
         }
@@ -128,6 +143,11 @@ pub fn build_spawn(
             }
             (sh, args, cwd.map(PathBuf::from))
         }
+        ShellKind::External { label } => {
+            return Err(format!(
+                "{label} sessions are observed, not started by AgentDock"
+            ));
+        }
     };
 
     if let Some(dir) = &host_cwd {
@@ -143,9 +163,19 @@ pub fn build_spawn(
         program,
         args,
         cwd: host_cwd,
-        env: vec![("AGENTDOCK".into(), "1".into())],
+        env: if pipe {
+            vec![
+                ("AGENTDOCK".into(), "1".into()),
+                // Line-buffered, UTF-8 output from Python producers (training scripts).
+                ("PYTHONUNBUFFERED".into(), "1".into()),
+                ("PYTHONIOENCODING".into(), "utf-8".into()),
+            ]
+        } else {
+            vec![("AGENTDOCK".into(), "1".into())]
+        },
         cols: cols.clamp(20, 500),
         rows: rows.clamp(5, 300),
+        pipe,
     })
 }
 
@@ -242,6 +272,7 @@ mod tests {
             None,
             80,
             24,
+            false,
         )
         .unwrap();
         assert_eq!(r.program, "powershell.exe");
@@ -249,7 +280,7 @@ mod tests {
             r.args,
             vec!["-NoLogo", "-NoProfile", "-Command", "Write-Output hi"]
         );
-        let r = build_spawn(&ShellKind::Powershell, Some("   "), None, 80, 24).unwrap();
+        let r = build_spawn(&ShellKind::Powershell, Some("   "), None, 80, 24, false).unwrap();
         assert_eq!(
             r.args,
             vec!["-NoLogo", "-NoProfile"],
@@ -267,6 +298,7 @@ mod tests {
             Some("/home/u"),
             80,
             24,
+            false,
         )
         .unwrap();
         assert_eq!(r.program, "wsl.exe");
@@ -282,22 +314,24 @@ mod tests {
             None,
             None,
             80,
-            24
+            24,
+            false,
         )
         .is_err());
     }
 
     #[test]
     fn rejects_bad_input() {
-        assert!(build_spawn(&ShellKind::Cmd, Some("a\0b"), None, 80, 24).is_err());
+        assert!(build_spawn(&ShellKind::Cmd, Some("a\0b"), None, 80, 24, false).is_err());
         let long = "x".repeat(MAX_COMMAND_LEN + 1);
-        assert!(build_spawn(&ShellKind::Cmd, Some(&long), None, 80, 24).is_err());
+        assert!(build_spawn(&ShellKind::Cmd, Some(&long), None, 80, 24, false).is_err());
         assert!(build_spawn(
             &ShellKind::Cmd,
             None,
             Some("Z:\\definitely\\missing\\dir"),
             80,
-            24
+            24,
+            false
         )
         .is_err());
     }

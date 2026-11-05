@@ -10,10 +10,13 @@ use serde::Serialize;
 use tokio::sync::broadcast;
 
 use super::event::AgentDockEvent;
+use super::notify::Notification;
 use super::resource::ResourceSample;
 use super::session::SessionSnapshot;
 use super::state::Transition;
 
+// Snapshots dominate the size; messages are short-lived broadcast clones.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum BusMessage {
@@ -21,6 +24,7 @@ pub enum BusMessage {
     SessionUpdated(SessionSnapshot),
     StateChanged(Transition),
     Resource(ResourceSample),
+    Notification(Notification),
 }
 
 #[derive(Clone)]

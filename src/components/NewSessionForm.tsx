@@ -20,6 +20,8 @@ export function NewSessionForm({ projects = [], defaultProjectId = null, onCreat
   const [command, setCommand] = useState("");
   const [cwd, setCwd] = useState("");
   const [projectId, setProjectId] = useState<string>(defaultProjectId ?? "");
+  const [mode, setMode] = useState<"" | "codex_jsonl" | "training_jsonl" | "agentdock_jsonl">("");
+  const [jsonlFile, setJsonlFile] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -52,6 +54,8 @@ export function NewSessionForm({ projects = [], defaultProjectId = null, onCreat
         command: command || null,
         cwd: cwd || null,
         project_id: projectId || null,
+        adapter: mode || null,
+        jsonl_file: mode === "training_jsonl" && jsonlFile ? jsonlFile : null,
       });
       upsertSession(s);
       setCommand("");
@@ -101,6 +105,33 @@ export function NewSessionForm({ projects = [], defaultProjectId = null, onCreat
               </option>
             ))}
           </select>
+        </div>
+      )}
+      {!compact && (
+        <div className="grid grid-cols-1 gap-2 md:grid-cols-[260px_1fr]">
+          <select className={input} value={mode} onChange={(e) => setMode(e.target.value as typeof mode)} name="mode" title="출력 해석 방식">
+            <option value="">일반 터미널 (PTY)</option>
+            <option value="codex_jsonl">Codex — codex exec --json (파이프)</option>
+            <option value="training_jsonl">학습 — Training JSONL (파이프)</option>
+            <option value="agentdock_jsonl">AgentDock Event JSONL (파이프)</option>
+          </select>
+          {mode === "training_jsonl" ? (
+            <input
+              className={`${input} font-mono`}
+              name="jsonl_file"
+              value={jsonlFile}
+              onChange={(e) => setJsonlFile(e.target.value)}
+              placeholder="(선택) 추적할 JSONL 로그 파일 — 비우면 stdout의 JSON 줄을 해석"
+            />
+          ) : (
+            <span className="self-center text-xs text-slate-500">
+              {mode === "codex_jsonl"
+                ? "예: codex exec --json \"테스트 수정\" — 이벤트로 도구 실행·파일 변경·턴 종료를 표시합니다."
+                : mode === "agentdock_jsonl"
+                  ? "stdout의 AgentDock Event v1 JSON 줄을 그대로 수집합니다."
+                  : "구조화된 이벤트가 없으면 진행률(%)은 표시하지 않습니다."}
+            </span>
+          )}
         </div>
       )}
       {!compact && (
