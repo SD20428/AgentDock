@@ -1,0 +1,13 @@
+{
+  "schema_version": "2.0",
+  "event_id": "event-x4",
+  "timestamp": "2026-11-06T10:00:00+09:00",
+  "host_id": "windows-local",
+  "project_id": null,
+  "session_id": "s1",
+  "parent_session_id": null,
+  "source": "agentdock_core",
+  "event_type": "session.started",
+  "confidence": "observed",
+  "payload": {}
+}

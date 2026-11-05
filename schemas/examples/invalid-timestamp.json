@@ -1,0 +1,13 @@
+{
+  "schema_version": "1.0",
+  "event_id": "event-x5",
+  "timestamp": "yesterday",
+  "host_id": "windows-local",
+  "project_id": null,
+  "session_id": "s1",
+  "parent_session_id": null,
+  "source": "agentdock_core",
+  "event_type": "session.started",
+  "confidence": "observed",
+  "payload": {}
+}

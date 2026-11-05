@@ -1,0 +1,117 @@
+import { useEffect, useMemo, useState } from "react";
+import { api, errorText } from "../services/api";
+import { useApp } from "../stores/AppStore";
+import type { ProjectInfo, ShellKind, ShellOption } from "../types";
+
+const key = (s: ShellKind) => (s.type === "wsl" ? `wsl:${s.distro ?? ""}` : s.type);
+
+interface Props {
+  projects?: ProjectInfo[];
+  defaultProjectId?: string | null;
+  onCreated?: (id: string) => void;
+  compact?: boolean;
+}
+
+export function NewSessionForm({ projects = [], defaultProjectId = null, onCreated, compact }: Props) {
+  const { upsertSession } = useApp();
+  const [shells, setShells] = useState<ShellOption[]>([]);
+  const [shellKey, setShellKey] = useState("powershell");
+  const [name, setName] = useState("");
+  const [command, setCommand] = useState("");
+  const [cwd, setCwd] = useState("");
+  const [projectId, setProjectId] = useState<string>(defaultProjectId ?? "");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    api.listShells().then(setShells).catch((e) => setError(errorText(e)));
+  }, []);
+
+  const project = useMemo(() => projects.find((p) => p.id === projectId) ?? null, [projects, projectId]);
+
+  // Selecting a project pre-fills its environment and folder.
+  useEffect(() => {
+    if (!project) return;
+    setCwd(project.path);
+    if (project.environment === "wsl") {
+      const distro = project.wsl_distro ?? shells.find((s) => s.shell.type === "wsl")?.shell;
+      if (distro) setShellKey(typeof distro === "string" ? `wsl:${distro}` : key(distro));
+    }
+  }, [project, shells]);
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const opt = shells.find((s) => key(s.shell) === shellKey);
+    if (!opt) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const s = await api.createSession({
+        name: name || null,
+        shell: opt.shell,
+        command: command || null,
+        cwd: cwd || null,
+        project_id: projectId || null,
+      });
+      upsertSession(s);
+      setCommand("");
+      setName("");
+      onCreated?.(s.id);
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const input = "rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-sm text-slate-100 placeholder:text-slate-500 focus:border-sky-500 focus:outline-none";
+  return (
+    <form onSubmit={submit} className="flex flex-col gap-2" data-testid="new-session-form">
+      <div className={`grid gap-2 ${compact ? "grid-cols-1 md:grid-cols-[150px_1fr_auto]" : "grid-cols-1 md:grid-cols-[170px_1fr]"}`}>
+        <select className={input} value={shellKey} onChange={(e) => setShellKey(e.target.value)} name="shell">
+          {shells.map((s) => (
+            <option key={key(s.shell)} value={key(s.shell)} disabled={!s.available}>
+              {s.label}
+              {!s.available ? " (설치 안 됨)" : ""}
+            </option>
+          ))}
+        </select>
+        <input
+          className={`${input} font-mono`}
+          name="command"
+          value={command}
+          onChange={(e) => setCommand(e.target.value)}
+          placeholder="실행할 명령 (비우면 대화형 셸) — 예: npm test"
+        />
+        {compact && (
+          <button type="submit" disabled={busy || shells.length === 0} className="rounded-md bg-sky-600 px-4 py-1.5 text-sm font-medium text-white hover:bg-sky-500 disabled:opacity-50">
+            {busy ? "시작 중…" : "세션 시작"}
+          </button>
+        )}
+      </div>
+      {!compact && (
+        <div className="grid grid-cols-1 gap-2 md:grid-cols-3">
+          <input className={input} name="name" value={name} onChange={(e) => setName(e.target.value)} placeholder="세션 이름 (선택)" />
+          <input className={`${input} font-mono`} name="cwd" value={cwd} onChange={(e) => setCwd(e.target.value)} placeholder="작업 폴더 (선택)" />
+          <select className={input} value={projectId} onChange={(e) => setProjectId(e.target.value)} name="project">
+            <option value="">프로젝트 없음</option>
+            {projects.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
+      {!compact && (
+        <div className="flex items-center gap-3">
+          <button type="submit" disabled={busy || shells.length === 0} className="rounded-md bg-sky-600 px-4 py-1.5 text-sm font-medium text-white hover:bg-sky-500 disabled:opacity-50">
+            {busy ? "시작 중…" : "세션 시작"}
+          </button>
+          <span className="text-xs text-slate-500">명령은 Rust Core에서 검증 후 선택한 셸에서만 실행됩니다.</span>
+        </div>
+      )}
+      {error && <div className="rounded bg-rose-950/60 px-2 py-1 text-xs text-rose-300">{error}</div>}
+    </form>
+  );
+}

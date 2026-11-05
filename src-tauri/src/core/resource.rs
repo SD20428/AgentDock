@@ -1,0 +1,199 @@
+//! ResourceMonitor: real CPU / RAM measurements via `sysinfo`.
+//!
+//! System-wide numbers and per-session numbers are reported separately.
+//! Per-session values are the sum over the session's process tree; they are
+//! not expected to add up to the system total.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use serde::Serialize;
+use sysinfo::{Pid, ProcessesToUpdate, System};
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct ProcessUsage {
+    pub pid: u32,
+    pub name: String,
+    /// Share of the whole machine (0..=100), i.e. per-core usage / cpu_count.
+    pub cpu_percent: f32,
+    pub memory_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct SessionUsage {
+    pub session_id: String,
+    pub root_pid: u32,
+    pub process_count: usize,
+    pub cpu_percent: f32,
+    pub memory_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct ResourceSample {
+    pub timestamp: String,
+    pub cpu_percent: f32,
+    pub cpu_count: usize,
+    pub memory_used_bytes: u64,
+    pub memory_total_bytes: u64,
+    /// AgentDock core process only (the WebView2 renderer runs in separate processes).
+    pub app: Option<ProcessUsage>,
+    pub sessions: Vec<SessionUsage>,
+    pub top_processes: Vec<ProcessUsage>,
+    pub warnings: Vec<String>,
+}
+
+pub struct ResourceMonitor {
+    sys: Mutex<Option<System>>,
+    pub init_error: Option<String>,
+    pub cpu_warn_percent: f32,
+    pub mem_warn_percent: f32,
+}
+
+impl Default for ResourceMonitor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ResourceMonitor {
+    pub fn new() -> Self {
+        match System::new() {
+            Ok(mut sys) => {
+                sys.refresh_cpu_usage();
+                sys.refresh_memory();
+                sys.refresh_processes(ProcessesToUpdate::All, true);
+                Self {
+                    sys: Mutex::new(Some(sys)),
+                    init_error: None,
+                    cpu_warn_percent: 90.0,
+                    mem_warn_percent: 90.0,
+                }
+            }
+            Err(e) => Self {
+                sys: Mutex::new(None),
+                init_error: Some(e.to_string()),
+                cpu_warn_percent: 90.0,
+                mem_warn_percent: 90.0,
+            },
+        }
+    }
+
+    pub fn host_name() -> Option<String> {
+        System::host_name().ok()
+    }
+
+    /// Take one sample. Call periodically (CPU usage is a delta between refreshes).
+    pub fn sample(&self, sessions: &[(String, u32)]) -> ResourceSample {
+        let mut guard = self.sys.lock().unwrap();
+        let Some(sys) = guard.as_mut() else {
+            return ResourceSample {
+                timestamp: crate::core::event::now_rfc3339(),
+                cpu_percent: 0.0,
+                cpu_count: 0,
+                memory_used_bytes: 0,
+                memory_total_bytes: 0,
+                app: None,
+                sessions: vec![],
+                top_processes: vec![],
+                warnings: vec![format!(
+                    "resource monitoring unavailable: {}",
+                    self.init_error.clone().unwrap_or_default()
+                )],
+            };
+        };
+        sys.refresh_cpu_usage();
+        sys.refresh_memory();
+        sys.refresh_processes(ProcessesToUpdate::All, true);
+
+        let cpu_count = sys.cpus().len().max(1);
+        let norm = |c: f32| (c / cpu_count as f32).clamp(0.0, 100.0);
+        let usage = |pid: Pid| {
+            sys.process(pid).map(|p| ProcessUsage {
+                pid: pid.as_u32(),
+                name: p.name().to_string_lossy().into_owned(),
+                cpu_percent: norm(p.cpu_usage()),
+                memory_bytes: p.memory(),
+            })
+        };
+
+        let mut children: HashMap<Pid, Vec<Pid>> = HashMap::new();
+        for (pid, p) in sys.processes() {
+            if let Some(parent) = p.parent() {
+                children.entry(parent).or_default().push(*pid);
+            }
+        }
+
+        let session_usage: Vec<SessionUsage> = sessions
+            .iter()
+            .filter_map(|(sid, root)| {
+                let root_pid = Pid::from_u32(*root);
+                sys.process(root_pid)?;
+                let mut stack = vec![root_pid];
+                let mut seen = std::collections::HashSet::new();
+                let (mut cpu, mut mem) = (0.0f32, 0u64);
+                while let Some(p) = stack.pop() {
+                    if !seen.insert(p) {
+                        continue;
+                    }
+                    if let Some(proc_) = sys.process(p) {
+                        cpu += proc_.cpu_usage();
+                        mem += proc_.memory();
+                    }
+                    if let Some(ch) = children.get(&p) {
+                        stack.extend(ch.iter().copied());
+                    }
+                }
+                Some(SessionUsage {
+                    session_id: sid.clone(),
+                    root_pid: *root,
+                    process_count: seen.len(),
+                    cpu_percent: norm(cpu),
+                    memory_bytes: mem,
+                })
+            })
+            .collect();
+
+        let mut top: Vec<ProcessUsage> = sys
+            .processes()
+            .keys()
+            .filter_map(|pid| usage(*pid))
+            .filter(|p| p.pid != 0)
+            .collect();
+        top.sort_by(|a, b| {
+            b.cpu_percent
+                .partial_cmp(&a.cpu_percent)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(b.memory_bytes.cmp(&a.memory_bytes))
+        });
+        top.truncate(8);
+
+        let cpu_percent = sys.global_cpu_usage();
+        let (used, total) = (sys.used_memory(), sys.total_memory());
+        let mut warnings = Vec::new();
+        if cpu_percent >= self.cpu_warn_percent {
+            warnings.push(format!(
+                "CPU 사용률 {:.0}% (임계값 {:.0}%)",
+                cpu_percent, self.cpu_warn_percent
+            ));
+        }
+        if total > 0 && (used as f64 / total as f64 * 100.0) as f32 >= self.mem_warn_percent {
+            warnings.push(format!(
+                "RAM 사용률 {:.0}% (임계값 {:.0}%)",
+                used as f64 / total as f64 * 100.0,
+                self.mem_warn_percent
+            ));
+        }
+
+        ResourceSample {
+            timestamp: crate::core::event::now_rfc3339(),
+            cpu_percent,
+            cpu_count,
+            memory_used_bytes: used,
+            memory_total_bytes: total,
+            app: usage(Pid::from_u32(std::process::id())),
+            sessions: session_usage,
+            top_processes: top,
+            warnings,
+        }
+    }
+}

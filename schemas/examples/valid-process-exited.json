@@ -1,0 +1,13 @@
+{
+  "schema_version": "1.0",
+  "event_id": "7b0c7f43-2d55-4a52-9f0c-5f2ab8a2d3a1",
+  "timestamp": "2026-11-06T10:02:00.123456Z",
+  "host_id": "windows-local",
+  "project_id": null,
+  "session_id": "session-002",
+  "parent_session_id": null,
+  "source": "agentdock_core",
+  "event_type": "process.exited",
+  "confidence": "observed",
+  "payload": { "exit_code": 1, "pid": 4242 }
+}

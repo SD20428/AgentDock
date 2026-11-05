@@ -1,0 +1,13 @@
+{
+  "schema_version": "1.0",
+  "event_id": "event-002",
+  "timestamp": "2026-11-06T10:01:00+09:00",
+  "host_id": "windows-local",
+  "project_id": "project-001",
+  "session_id": "training-001",
+  "parent_session_id": null,
+  "source": "training_jsonl",
+  "event_type": "training.progress",
+  "confidence": "observed",
+  "payload": { "epoch": 35, "total_epochs": 50, "progress": 0.7, "loss": 0.024, "accuracy": 0.95 }
+}

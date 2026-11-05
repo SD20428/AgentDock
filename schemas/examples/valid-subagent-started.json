@@ -1,0 +1,13 @@
+{
+  "schema_version": "1.0",
+  "event_id": "event-uuid",
+  "timestamp": "2026-11-06T10:00:00+09:00",
+  "host_id": "windows-local",
+  "project_id": "project-001",
+  "session_id": "session-001",
+  "parent_session_id": null,
+  "source": "claude_hook",
+  "event_type": "agent.subagent.started",
+  "confidence": "observed",
+  "payload": { "agent_id": "agent-123", "agent_type": "Explore" }
+}
