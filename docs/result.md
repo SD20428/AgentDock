@@ -17,7 +17,12 @@
 | 실제 Claude Code hooks | claude 2.1.319 | **PASS 28/28** (§7) |
 | 실제 Codex CLI | codex-cli 0.167.0 | **PASS 13/13** (§8) + 실제 출력 fixture 테스트 3개 PASS |
 | 실제 PyTorch `SummaryWriter` | torch 2.15.0+cpu, tensorboard 2.21.0 | **PASS** (§6.2) |
-| GUI E2E, 트레이, 토스트, 설치 패키지, 성능 | — | **NOT RUN** (§10) |
+| GUI E2E (실제 Windows 창, CI exe) | Windows 10.0.26200, WebView2 156, Node v26.13.0 | **37/43** — 실패 6건은 모두 환경 원인(Windows에 `py`·git 없음) (§11.2) |
+| GUI 강제 종료 후 재실행 (G6) | 같음 | **PASS 6/6** (§11.3) |
+| GUI 2개 동시 시작 (G6) | 같음 | **PASS** — supervisor 1개, GUI 2개 모두 연결 (§11.4) |
+| 이벤트 → UI 표시 지연 (G14) | 같음, 부하 세션 5개 | **PASS** p95 16.6 ms (목표 ≤ 1000 ms) (§11.5) |
+| 메모리 (G14) | 같음 | 측정함: GUI 36–43 MB, WebView2 509–524 MB(WS), supervisor 28 MB (§11.6) |
+| 트레이, 토스트, 설치 패키지 | — | **NOT RUN** (§10) |
 
 ## 2. 실행 환경
 
@@ -257,14 +262,97 @@ Claude가 `sleep 25`를 백그라운드로 실행했기 때문에 재시작 후 
 
 | 항목 (RELEASE_CHECKLIST) | 상태 | 이유 |
 |---|---|---|
-| G5 GUI E2E (`scripts/e2e-cdp.mjs`) | NOT RUN | GUI는 Windows 전용이다. exe artifact는 있지만 이 PC의 Windows 측에 Node.js가 없고 WebView2 원격 디버깅 연결을 구성하지 않았다 |
-| G6 GUI 재시작·동시 GUI 시작 (실제 창) | NOT RUN | 같음. supervisor 수준은 Windows CI `supervisor_tests`·`supervisor_lock_tests`로 PASS |
+| G5 GUI E2E | 부분 | 37/43 (§11.2). TC-05 화면 경로와 프로젝트 git 정보는 Windows에 Python 런처·git이 없어 미확인 |
 | G7 트레이, G8 토스트 | NOT RUN | 실제 데스크톱에서 클릭하고 눈으로 확인해야 함 |
-| G9 설치 패키지 (NSIS/MSI) | NOT RUN | `--no-bundle` 빌드만 수행 |
+| G9 설치 패키지 (NSIS/MSI) | NOT RUN | CI에 번들 빌드를 추가했지만(미커밋) 아직 실행 전. 이 PC에 설치하는 것은 사용자 확인 필요 |
 | G10 대화형 Claude 승인 대기 | NOT RUN | `-p` 모드로는 만들 수 없음 (나머지 Claude 항목은 §7 PASS) |
 | G12 TF2 `tf.summary` | NOT RUN | TensorFlow 미설치 (PyTorch는 §6.2 PASS) |
-| G14 성능 (이벤트 표시 p95 ≤ 1초, 메모리) | NOT RUN | UI 표시 지연은 GUI가 있어야 측정 가능 |
 | G15 Windows AppData 권한, 외부 통신 확인 | NOT RUN | Windows 데스크톱 필요. Unix 권한과 마스킹은 테스트로 PASS |
 | 화면 결과 (R-01–R-04 UI 표시) | NOT RUN | 코어·RPC·실제 CLI 수준에서만 확인 |
 
-배포 판단: [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) 기준 **NO-GO**. G1–G4는 `b463953`에서 PASS(CI)했다. G5–G9와 G14는 Windows 데스크톱에서 직접 실행해야 한다.
+배포 판단: [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) 기준 **NO-GO**. G1–G4는 `b463953`에서 PASS(CI), G6·G14는 실제 Windows에서 PASS, G5는 부분 통과다. G7–G9, G15의 Windows 부분, 대화형 Claude 승인 대기, TF2가 남아 있다.
+
+## 11. 실제 Windows 데스크톱 테스트 (이 PC)
+
+### 11.1 구성
+
+| 항목 | 내용 |
+|---|---|
+| OS | Windows 10.0.26200 (호스트 이름 `뇨옫` — `host_id: windows-뇨옫`은 정상값이다. 콘솔 코드페이지 때문에 깨져 보였을 뿐 결함이 아님) |
+| 실행 파일 | CI run 42211639783(`b463953`)의 `agentdock.exe` artifact. `e0a444d`는 테스트·문서만 바꿨으므로 제품 코드가 같음 |
+| 런타임 | WebView2 156.0.4314.58, Node.js v26.13.0 (Windows, 사용자 설치) |
+| 격리 | `AGENTDOCK_DATA_DIR=C:\Users\09042\AgentDockE2E\data`, `AGENTDOCK_CLAUDE_SETTINGS`도 임시 파일. 사용자의 실제 AgentDock 데이터와 Claude 설정은 건드리지 않음 |
+| 저장소 사본 | `git archive HEAD examples scripts src-tauri/tests/fixtures` → `C:\Users\09042\AgentDockE2E\repo` |
+| 구동 | `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9333`으로 GUI 실행, Windows의 Node로 CDP 스크립트 실행 (WSL은 NAT 모드라 Windows의 localhost에 접근할 수 없어 WSL Node는 사용할 수 없음) |
+| 증거 | 스크린샷 15장과 `results.json`: `C:\Users\09042\AgentDockE2E\screens` |
+
+### 11.2 GUI E2E — `node scripts\e2e-cdp.mjs` → 37/43
+
+| 영역 | 체크 | 결과 |
+|---|---|---|
+| Supervisor / IPC | GUI가 별도 supervisor 프로세스에 연결, `app_info` 왕복, SQLite 초기화 | PASS (3) |
+| 화면 | 제목, 사이드바 8개, 페이지 7개 렌더링, Agents의 hook 상태 표시 | PASS (10) |
+| TC-01 | 실행 중에는 진행률 없이 indeterminate 링, 터미널을 숨겨도 계속 실행, 숨긴 상태에서 완료 감지(`COMPLETED exit=0 last=job-finished`), 카드에 완료 표시 | PASS (5) |
+| TC-06 | `exit 7` → FAILED, 카드에 exit 7 표시 | PASS (2) |
+| TC-02 | 동시 세션 6개(PowerShell 3, CMD 2, **WSL·Ubuntu 1**) 표시, 각 세션의 상태와 exit 코드 독립(0/2/0/9/0/0), 로그가 섞이지 않음 | PASS (8) |
+| Test 7 | 30000줄(2,179,123 bytes) 출력 중 페이지 전환 76회 — 출력 세션 완료, 전환 p95 **18 ms** (max 23 ms) | PASS (2) |
+| 이벤트 | SQLite 저장, 중복 이벤트 무시, 잘못된 이벤트 거부(중단 없음) | PASS (3) |
+| 프로젝트 | 프로젝트 단위 이벤트 조회, 등록 해제해도 폴더 유지 | PASS (2) |
+| 프로젝트 | git 정보가 포함된 프로젝트 등록 | **FAIL (환경)** — Windows에 git 없음 → `git: null` |
+| TC-05 학습 | determinate 링, 학습 차트, 50 epoch 완료 (실패 체크 5개) | **FAIL (환경)** — 스크립트가 `py`를 실행하지만 Windows에 Python 런처가 없음. 세션은 `exit 1`로 끝났고 AgentDock은 이를 FAILED로 정확히 표시했다. 같은 시나리오는 Windows CI `agent_tests::training_jsonl_stdout_50_epochs`에서 PASS |
+| TC-04 | Codex JSONL: 도구 3회, 계획 1/2, 가짜 진행률 없음, Agents 타임라인 | PASS (1) |
+| 알림 | 실패·완료 알림이 앱 안에 표시됨 | PASS (1) |
+
+스크린샷을 직접 확인했다. 다중 세션 대시보드(완료·실패 카드와 exit 코드)와 Codex 타임라인이 체크 내용과 일치했다. 관찰: Agents 화면 캡처에서 사이드바의 "Agents"와 "Training"이 둘 다 강조돼 보였다. 캡처 시점의 실제 마우스 hover로 보이며 결함인지는 확정하지 않았다.
+
+### 11.3 G6 — GUI 강제 종료 후 재실행 (`scripts\g6-cdp.mjs`) → PASS 6/6
+
+순서: 40초짜리 PowerShell 세션 시작 → GUI를 `Stop-Process -Force`(충돌 상황 모사) → 8초 대기 → GUI 재실행.
+
+| 체크 | 결과 |
+|---|---|
+| GUI 종료 후에도 supervisor 살아 있음 | PASS (pid 5216) |
+| 재실행한 GUI가 같은 supervisor에 재연결 | PASS — pid 5216 → 5216 |
+| GUI가 없는 동안 세션이 계속 실행됨 | PASS — `RUNNING live=true` |
+| GUI가 없는 동안의 출력이 scrollback에 있음 | PASS — tick 12개 |
+| 터미널 재부착 시 scrollback 재생 | PASS |
+| 재부착 후 실시간 출력 계속 | PASS — tick 12 → 29 |
+| 정상 완료 | PASS — COMPLETED |
+
+### 11.4 G6 — GUI 2개 동시 시작 → PASS
+
+빈 데이터 폴더(`data2`)에서 `Start-Process`로 GUI 2개를 동시에 실행했다.
+
+| 체크 | 결과 |
+|---|---|
+| `data2`용 supervisor 수 | **1** (pid 14224) |
+| runtime 파일의 pid | 14224 (일치) |
+| `supervisor.lock` 파일 | 있음 (Windows `LockFileEx`) |
+| GUI 2개 모두 살아 있음 | PASS |
+| supervisor에 연결된 TCP 연결 | 2 (GUI 2개 모두 연결됨) |
+
+관찰: 첫 시도에서는 디버그 포트 인자로 실행한 GUI가 이미 떠 있는 상태에서, 인자 없이 GUI 2개를 시작했더니 둘 다 바로 종료됐다(데이터 폴더조차 만들지 않음). WebView2는 같은 사용자 데이터 폴더에 서로 다른 인자로 두 번째 인스턴스를 만들지 않는 것으로 보인다. 테스트용 인자를 쓸 때만 생기는 상황이지만, 사용자에게 오류 표시 없이 종료된다는 점은 기록해 둔다(원인 확정 안 함).
+
+### 11.5 G14 — 이벤트 → UI 표시 지연 (`scripts\perf-cdp.mjs 60 5`) → PASS
+
+- 측정 방법: 페이지 안에서 `performance.now()`로 시간을 잰다. Claude `PreToolUse` hook을 GUI → supervisor RPC로 보내고, supervisor가 저장·publish하면 GUI store가 갱신·렌더링한다. 고유 표식 문자열이 대시보드 세션 카드에 **보일 때까지**의 시간이며, `requestAnimationFrame` 단위로 확인한다.
+- 부하: PowerShell 세션 5개가 측정 내내 계속 출력했다(측정 중 세션당 약 2.83–2.88 MB, 합계 약 14.3 MB).
+
+| 표본 | 표시됨 | 누락 | min | p50 | **p95** | max |
+|---|---|---|---|---|---|---|
+| 60 | 60 | 0 | 9.4 ms | 13.4 ms | **16.6 ms** | 20.2 ms |
+
+목표(p95 ≤ 1초) 충족. 한계: 같은 PC에서 GUI가 직접 보낸 이벤트를 측정했다. 외부 hook 프로세스의 시작 시간(`agentdock hook claude` 실행)은 포함되지 않는다.
+
+### 11.6 G14 — 메모리 (Working Set / Private)
+
+| 시점 | GUI `agentdock.exe` | WebView2 (GUI 자식 6개) | Supervisor | 세션 자식 프로세스 |
+|---|---|---|---|---|
+| E2E + 성능 측정 직후 | 43.4 / 8.7 MB | 508.9 / 310.0 MB | 27.6 / 16.7 MB | 0개 |
+| GUI 재실행 직후 (새 창) | 36.5 / 6.6 MB | 524.3 / 344.0 MB | 27.9 / 17.1 MB | — |
+
+새 창의 WebView2 사용량이 테스트 직후와 같은 수준이다. 따라서 약 0.5 GB는 **WebView2 기본 사용량**이며 테스트 중 누적이 아니다. AgentDock 자체 프로세스(GUI + supervisor)는 합계 약 65–70 MB(WS)다. 합격 기준이 정해져 있지 않아 측정값만 기록한다.
+
+### 11.7 정리
+
+테스트가 끝난 뒤 만든 GUI·supervisor 프로세스는 모두 종료했다(`agentdock` 프로세스 0개). 테스트 데이터와 스크린샷은 `C:\Users\09042\AgentDockE2E`에 남겨 두었다. 측정 스크립트 `scripts/perf-cdp.mjs`, `scripts/g6-cdp.mjs`는 저장소에 추가했다.

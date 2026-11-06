@@ -58,14 +58,18 @@ jobs:
       - name: Rust tests (gui feature, Windows-only integration tests with ConPTY)
         working-directory: src-tauri
         run: cargo test --no-fail-fast
-      - name: Release build (no installer)
+      # Full build: release exe plus NSIS (setup.exe) and MSI installers (G9).
+      - name: Release build with installers
         if: always()
-        run: npx tauri build --no-bundle
-      - name: Keep the release exe (for manual GUI / E2E checks on this commit)
+        run: npx tauri build
+      - name: Keep the release exe and installers (for manual GUI / install checks on this commit)
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: agentdock-windows-${{ github.sha }}
-          path: src-tauri/target/release/agentdock.exe
+          path: |
+            src-tauri/target/release/agentdock.exe
+            src-tauri/target/release/bundle/nsis/*.exe
+            src-tauri/target/release/bundle/msi/*.msi
           if-no-files-found: warn
           retention-days: 14
