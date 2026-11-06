@@ -24,7 +24,10 @@
 * **Raw terminal logs**: kept in memory only (512 KB ring per session). Persisting is opt-in
   (Settings) and limited to an ANSI-stripped, masked 16 KB tail per session.
 * **Retention**: events older than the configured retention (default 30 days) are pruned on start.
-* **Network**: no outbound network traffic. CSP restricts the webview to local assets and IPC.
+* **Network**: AgentDock itself (GUI, supervisor, hook forwarder) makes no outbound network connections; its
+  only socket is the supervisor's RPC listener on 127.0.0.1. CSP restricts the webview to local assets and IPC.
+  This does **not** restrict the processes the user starts in AgentDock sessions (shells, Claude Code, Codex,
+  training scripts) — they have the user's normal network access.
 * **Git**: reads `rev-parse`, `status --porcelain`, `worktree list`, `show-ref`, `check-ref-format`.
   The only writes are user-initiated: `git worktree add -b <new branch>` (new branch only; target folder must
   not exist or be empty and must be outside the repository) and `git worktree remove` **without** `--force`
@@ -40,6 +43,14 @@
   edited; parent folders untouched. Windows: unchanged, relies on the per-user `%APPDATA%` ACL); unauthenticated connections are closed; token compared in
   constant time. `attach_output`/`detach_output`/`shutdown` are not reachable through the GUI's generic
   `rpc` command; `shutdown` refuses while sessions run unless `stop_sessions` is set.
+* **Supervisor resource limits** (implemented in round 5, tested headless on Linux, not yet on Windows): the
+  `Hello` must arrive within 5 s and be ≤ 64 KB; request frames ≤ 8 MB (reading stops at the limit); a bounded
+  outgoing queue with exact byte accounting; output dropped above 32 MB and bus pushes above 16 MB queued per
+  connection (client re-attaches / resyncs); ≤ 32 concurrent requests per connection. Values and behaviour:
+  ARCHITECTURE.md, "RPC". These bound memory and task growth per connection; there is no limit on the number of
+  connections a local process can open.
+* **Single owner of the data folder**: one supervisor per data directory, enforced by an OS file lock taken
+  before the database is opened (no two processes write the same DB or mark each other's sessions orphaned).
 * **Claude Code hooks**: installed only after explicit consent (`consent: true` is enforced in the core),
   merge-only with backup, observation-only forwarder (no output, exit 0). Prompts and tool inputs are
   stored only as masked, truncated summaries.

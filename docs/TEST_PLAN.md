@@ -1,5 +1,49 @@
 # Test Plan & Results
 
+## Current summary (latest run: Round 5, 2026-11-06, Linux headless)
+
+Rounds 1–4 below are **history**: each PASS refers to the code and environment of that round. This table is
+the state of the latest commit.
+
+| Check | Latest result | Round / environment |
+|---|---|---|
+| `cargo test --no-default-features` | **PASS 89** (64 unit + 25 integration) | 5 · WSL 2 Linux |
+| `cargo fmt --check`, `cargo clippy --no-default-features --all-targets` | PASS, 0 warnings | 5 · WSL 2 Linux |
+| Windows-only test binaries (`session_tests`, `agent_tests`, `resource_tests`, `supervisor_tests`) | **not run** (compile to 0 tests on Linux; last run in round 2) | — |
+| `cargo test` with the `gui` feature, `npx tauri build` | **not run** since round 2 | — |
+| `npm test`, `npm run build` | **not run** since round 3 (no Node.js in rounds 4–5; frontend unchanged since) | — |
+| GUI E2E (`scripts/e2e-cdp.mjs`), tray, toasts, installer | **not run** since round 2 (tray, installer never) | — |
+| Real Claude Code | last PASS round 2 (older code) | — |
+| Real Codex CLI, PyTorch / TF2 TensorBoard writers | **never run** (fixtures / tensorboardX only) | — |
+| Event display p95 ≤ 1 s, app memory | **not measured** | — |
+
+PRD scenario coverage (latest automated evidence):
+
+| Scenario | Automated evidence | Gap |
+|---|---|---|
+| TC-01 … TC-06 | round 1–2 Windows tests and GUI E2E | not re-run on the latest commit |
+| TC-07 worktrees | `workspace_tests` (round 3, 5 Linux) | Windows GUI not run |
+| TC-08 event failures | malformed hook/JSONL input (`adapters::*::tests`), duplicates (`state::tests`, `event_integrity_tests`), lifecycle boundaries and restart (`event_integrity_tests::observed_restart_needs_a_newer_start`, `review_regression_tests::r02_*`, `r03_*`), reconnect after supervisor restart (`review_regression_tests::r04_*`), concurrent supervisor start (`supervisor_lock_tests`), RPC overload / slow consumer (`rpc_limits_tests`) | UI behaviour during reconnect only covered by round 2 GUI E2E |
+
+Release gates: [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md).
+
+### CI job split
+
+`.github/workflows/ci.yml` runs two separate jobs; a green Linux job is **not** Windows verification:
+
+* `linux-headless` (ubuntu): `cargo fmt --check`, `cargo clippy --no-default-features --all-targets`,
+  `cargo test --no-default-features`, `npm ci && npm test && npm run build`.
+* `windows-gui` (windows): `npm ci && npm test`, `cargo test` (default `gui` feature — runs the Windows-only
+  integration tests with real ConPTY/PowerShell/CMD), `npx tauri build --no-bundle`. GUI E2E, tray, toasts and
+  installers stay manual (RELEASE_CHECKLIST.md).
+
+A job reports how many tests ran per binary; a Windows-only binary with 0 tests in the Linux job is expected
+and must not be counted as Windows coverage.
+
+---
+
+# Round 1 — Phase 0–2 (2026-11-06)
+
 Environment of the recorded run: Windows 11 Pro 10.0.26200, rustc 1.99.1, Node 24.18.1,
 WebView2 156, WSL 2 with Ubuntu. Date: 2026-11-06.
 
@@ -201,3 +245,60 @@ Windows-only test binaries compile to 0 tests), all PASS. `cargo fmt --check`: c
   (`meta::apply` and the `SessionSnapshot` literals are internal to `session.rs`), but this is not proven by a run.
 * Windows behaviour of `write_runtime` (same write + rename as before, plus `create_new` / `sync_all`) — not run.
 * Frontend (`npm test`, `npm run build`) — unchanged and not run (Node.js not installed in this environment).
+
+---
+
+# Round 5 — Review R-01…R-06: project attribution, lifecycle metadata, restore, reconnect, supervisor lock, RPC limits (2026-11-06)
+
+Environment: **WSL 2 Linux 6.18.54.1-microsoft-standard-WSL2**, rustc 1.99.1, git. No Windows toolchain or
+target, no Node.js. Review: [REVIEW_STATUS_AND_ACTIONS_2026-11-06.md](REVIEW_STATUS_AND_ACTIONS_2026-11-06.md).
+
+## Fixes
+
+| # | Issue | Fix |
+|---|---|---|
+| R-01 | Claude hook events were stored with `project_id = null`; only the session snapshot got the project, so project queries / export / log deletion missed them. | `SessionManager::attribute_project` before storage (explicit id kept; else the session's project; else cwd → project, incl. external linked worktrees). One shared filter `storage::EVENT_FILTER` for query, export and deletion that also attributes older `null` rows through the session snapshot. |
+| R-02 | Previous-lifecycle events reached `meta::apply` with `latest = false`, which still added sub-agents (RUNNING) and tool counts. | Previous-lifecycle events skip metadata entirely; a new lifecycle clears per-run metadata; stop-before-start remembered (bounded) → late start is COMPLETED; start after the session ended → UNKNOWN. |
+| R-03 | `StateEngine::restore` dropped progress and the stale floor; stored *live* snapshots were re-registered as CREATED. | `RestoredState` (state, progress, `last_applied_event_at` stale floor with fallback to `last_event_at`, lifecycle floor); every stored snapshot is restored. |
+| R-04 | After a restart a DISCONNECTED observed session became RUNNING on new activity but stayed `live = false`. | Current activity that moves a DISCONNECTED observed session to a non-terminal state sets `live = true` in the same step. Managed / terminal / stale: unchanged. |
+| R-05 | Single instance was a check-then-act on `supervisor.json`; simultaneous starts all initialised a core. | OS file lock `supervisor.lock` taken before the core and held for the process lifetime; losers wait ≤ 5 s for a live owner and exit 0. |
+| R-06 | No frame limit / auth timeout, unbounded queue, output byte counter skewed by other messages, unlimited request tasks. | Frame limits, 5 s auth timeout, bounded `Outbox` with exact per-message byte accounting, output / push budgets with overflow / resync, 32 in-flight requests per connection, bounded flush at disconnect. |
+
+## Automated (new)
+
+| Area | Test | Result |
+|---|---|---|
+| R-01 | `review_regression_tests::r01_observed_events_follow_the_session_project` (real `AppCore` + RPC dispatcher + `ingest_hook`; project folder, **external linked worktree** (real git), other project, unregistered cwd; explicit id, legacy null row; query = export; project log deletion keeps other project / unattributed events and transitions) | PASS |
+| R-02 | `review_regression_tests::r02_previous_lifecycle_events_do_not_touch_current_metadata` (old sub-agent start/stop, tool completed, plan after resume; same-lifecycle stop-before-start; start after end), `meta::tests::late_subagent_start_after_stop_or_end_is_not_running` | PASS |
+| R-03 | `review_regression_tests::r03_progress_and_state_survive_reopening_the_database` (**file DB closed and reopened**; informational, duplicate, stale events; running session stale floor), `r03_snapshot_without_new_fields_is_compatible`, `state::tests::restore_keeps_progress_and_stale_floor` | PASS |
+| R-04 | `review_regression_tests::r04_observed_session_reconnects_after_appcore_restart` (**real `AppCore` restart on a file DB**: DISCONNECTED → stale event ignored → current hook → RUNNING + live + active count 1; ended session not revived), `r04_managed_session_is_not_reconnected` | PASS |
+| R-05 | `supervisor_lock_tests::concurrent_starts_leave_exactly_one_owner` (4 real `--supervisor` processes at once → 1 owner, 3 exit 0 "already running"; 3 more started while a managed session runs → session stays RUNNING in memory and DB), `killed_owner_leaves_no_stale_lock` (SIGKILL owner, stale runtime file → next start owns), `paths::tests::instance_lock_is_exclusive_and_released_on_drop` | PASS (Linux) |
+| R-06 | `rpc_limits_tests::unauthenticated_connection_times_out`, `oversized_frames_close_the_connection` (before and after auth; others still served), `request_flood_keeps_other_clients_responsive` (3000 pipelined requests, none read → other clients answered < 2 s → all 3000 answered later), `non_reading_client_is_bounded` (≈400 MB output to a client that does not read → sink dropped, others responsive, `output-overflow` delivered), `rpc::server::tests::outbox_counts_every_message_exactly` (mixed stream), `frames_are_bounded` | PASS (Unix for the output test) |
+
+Checked against the previous source (fixes stashed): all six `review_regression_tests` failed (event
+`project_id` null, `old-agent` sub-agent added, progress `None` after reopen, stale event applied after
+restore, RUNNING with `live = false`); `concurrent_starts_leave_exactly_one_owner` failed 3/3 (several
+supervisors kept running); `unauthenticated_connection_times_out` and `oversized_frames_close_the_connection`
+failed. `request_flood_*` and `non_reading_client_is_bounded` also pass on the old server (it already dropped
+output above 32 MB); the counter skew is covered by the `Outbox` unit test.
+
+Totals on Linux: Rust **89** (64 unit + 25 integration: event_integrity 4, review_regression 6, rpc_limits 4,
+schema 3, supervisor_lock 2, training_log 4, workspace 2), all PASS. `cargo fmt --check`: clean.
+`cargo clippy --no-default-features --all-targets`: 0 warnings.
+
+## Policies decided in this round
+
+* Events of an existing session are attributed to the session's project; a session is not re-attributed when
+  a project is registered later. Older `null` rows are attributed at query time, not rewritten.
+* A resumed observed session is a new run: per-run metadata is cleared (history stays in the event log).
+* Reconnect needs an event that is current for the restored engine; no wall-clock window (a window would
+  re-create the RUNNING + `live = false` mismatch for events that are current but older than the window).
+
+## Not verified in this round
+
+* Windows: `gui` build, Windows-only integration tests (incl. `supervisor_tests` — its sequential single-instance
+  test now goes through the lock), `LockFileEx` behaviour of `File::try_lock`, ConPTY output through the new
+  RPC queue. Only Linux was compiled; no Windows target was installed.
+* Frontend: unchanged; `npm test` / `npm run build` not run (no Node.js). New snapshot fields
+  (`last_applied_event_at`, `orphan_subagent_stops`) are optional and ignored by the UI.
+* GUI reaction to `output-overflow` / `resync` under real load, and the 1 s p95 latency target.

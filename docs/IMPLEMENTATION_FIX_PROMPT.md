@@ -1,3 +1,8 @@
+> **상태: 완료 (Round 4 반영됨)** — 아래 4건은 이미 수정되었고 회귀 테스트가 있다
+> (근거: [TEST_PLAN.md](TEST_PLAN.md) Round 4, `event_integrity_tests`, `paths::tests`, `state::tests`, `meta::tests`).
+> 이 파일을 새 작업 요청으로 다시 사용하지 말 것. 이후 검토와 남은 작업은
+> [REVIEW_STATUS_AND_ACTIONS_2026-11-06.md](REVIEW_STATUS_AND_ACTIONS_2026-11-06.md)를 참고 (R-01–R-06은 Round 5에서 처리).
+
 # 구현 검토 후 수정 작업 프롬프트
 
 이 저장소의 docs/*.md와 실제 구현을 확인하고, 아래 검토 결과를 재검증한 뒤 확인된 문제를 수정해줘. 계획 제시에서 멈추지 말고 구현, 회귀 테스트, 문서 갱신까지 완료해줘.

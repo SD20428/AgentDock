@@ -125,7 +125,26 @@ pub struct TrackedState {
     seen_order: VecDeque<String>,
 }
 
+/// Everything the engine needs to continue a session loaded from storage
+/// (supervisor restart) exactly where it stopped: state, last explicit progress,
+/// the time of the last applied event (stale detection) and the lifecycle floor.
+#[derive(Debug, Clone)]
+pub struct RestoredState {
+    pub state: SessionState,
+    pub confidence: Confidence,
+    pub reason: String,
+    pub exit_code: Option<i64>,
+    pub progress: Option<f64>,
+    pub last_event_time: Option<DateTime<FixedOffset>>,
+    pub lifecycle_start: Option<DateTime<FixedOffset>>,
+}
+
 impl TrackedState {
+    /// Time of the last event the engine applied (not older than any applied before).
+    pub fn last_event_time(&self) -> Option<DateTime<FixedOffset>> {
+        self.last_event_time
+    }
+
     fn new() -> Self {
         Self {
             state: SessionState::Created,
@@ -173,20 +192,21 @@ impl StateEngine {
             .or_insert_with(TrackedState::new);
     }
 
-    /// Restore a session loaded from storage with a fixed state.
-    pub fn restore(
-        &mut self,
-        session_id: &str,
-        state: SessionState,
-        confidence: Confidence,
-        reason: &str,
-        exit_code: Option<i64>,
-    ) {
+    /// Restore a session loaded from storage. Progress, the last applied event
+    /// time and the lifecycle floor are kept, so informational, stale or
+    /// previous-lifecycle events after a restart behave as before it.
+    pub fn restore(&mut self, session_id: &str, r: RestoredState) {
         let mut t = TrackedState::new();
-        t.state = state;
-        t.confidence = confidence;
-        t.reason = reason.to_string();
-        t.exit_code = exit_code;
+        t.state = r.state;
+        t.confidence = r.confidence;
+        t.reason = r.reason;
+        t.exit_code = r.exit_code;
+        t.progress = r.progress.filter(|p| (0.0..=1.0).contains(p));
+        t.lifecycle_start = r.lifecycle_start;
+        t.last_event_time = match (r.last_event_time, r.lifecycle_start) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
         self.sessions.insert(session_id.to_string(), t);
     }
 
@@ -669,6 +689,57 @@ mod tests {
         assert!(matches!(e.apply(&old_exit), ApplyOutcome::Ignored(_)));
         let t = e.get("s").unwrap();
         assert_eq!((t.state, t.exit_code), (SessionState::Running, None));
+    }
+
+    #[test]
+    fn restore_keeps_progress_and_stale_floor() {
+        let mut e = StateEngine::new();
+        e.restore(
+            "s",
+            RestoredState {
+                state: SessionState::Completed,
+                confidence: Confidence::Observed,
+                reason: "session ended".into(),
+                exit_code: Some(0),
+                progress: Some(0.8),
+                last_event_time: parse_ts("2026-01-01T00:00:10+00:00"),
+                lifecycle_start: None,
+            },
+        );
+        let t = e.get("s").unwrap();
+        assert_eq!((t.state, t.progress), (SessionState::Completed, Some(0.8)));
+        // Informational event: no state change, progress kept.
+        e.apply(&at(
+            ev("s", "agent.message", json!({})),
+            "2026-01-01T00:00:11+00:00",
+        ));
+        assert_eq!(e.get("s").unwrap().progress, Some(0.8));
+        // Older than the restored last applied event: stale.
+        let old = at(
+            ev("s", types::TASK_STARTED, json!({})),
+            "2026-01-01T00:00:05+00:00",
+        );
+        assert_eq!(e.freshness(&old), Freshness::Stale);
+
+        // Running session: a stale progress event stays ignored after restore.
+        e.restore(
+            "r",
+            RestoredState {
+                state: SessionState::Running,
+                confidence: Confidence::Observed,
+                reason: "activity".into(),
+                exit_code: None,
+                progress: Some(0.5),
+                last_event_time: parse_ts("2026-01-01T00:00:10+00:00"),
+                lifecycle_start: None,
+            },
+        );
+        let late = at(
+            ev("r", types::TRAINING_PROGRESS, json!({"progress": 0.1})),
+            "2026-01-01T00:00:02+00:00",
+        );
+        assert!(matches!(e.apply(&late), ApplyOutcome::Ignored(_)));
+        assert_eq!(e.get("r").unwrap().progress, Some(0.5));
     }
 
     fn parse_ts(s: &str) -> Option<DateTime<FixedOffset>> {

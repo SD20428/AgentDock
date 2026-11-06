@@ -20,6 +20,17 @@ pub struct SubagentInfo {
     pub tool_calls: u64,
 }
 
+/// A sub-agent stop received before its start (out-of-order delivery). Kept so
+/// the late start is recorded as already finished instead of RUNNING forever.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct OrphanStop {
+    pub agent_id: String,
+    pub at: String,
+}
+
+/// Bound for remembered stops without a start.
+pub const MAX_ORPHAN_STOPS: usize = 64;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct TrainingInfo {
     /// started | progress | completed | failed | ended_unconfirmed
@@ -68,6 +79,7 @@ pub struct MetaTarget<'a> {
     pub training: &'a mut Option<TrainingInfo>,
     pub plan: &'a mut Option<PlanInfo>,
     pub tool_calls: &'a mut u64,
+    pub orphan_stops: &'a mut Vec<OrphanStop>,
 }
 
 pub const MAX_METRIC_POINTS: usize = 5000;
@@ -94,12 +106,25 @@ pub fn is_terminal_event(ty: &str) -> bool {
 
 /// Apply `ev` to the session metadata.
 ///
-/// `latest` is false for events the state engine did not accept as current
-/// (stale, ignored after the session ended, or from a previous lifecycle). Those
+/// Events of a *previous lifecycle* must not be passed here at all (the caller
+/// keeps them as stored history only).
+///
+/// `latest` is false for events of the current lifecycle that the state engine
+/// did not accept as current (stale, or ignored after the session ended). Those
 /// never overwrite "latest value" fields — last activity / event time, plan,
 /// training status and metrics, the metric history — but still record
 /// order-independent facts: sub-agent start/stop and tool call counts.
-pub fn apply(m: MetaTarget<'_>, ev: &AgentDockEvent, history: &mut Vec<MetricPoint>, latest: bool) {
+///
+/// `session_ended` = the session is in a terminal state after this event. A
+/// sub-agent whose start only arrives then is recorded as UNKNOWN (the parent
+/// ended without a stop for it), never as RUNNING.
+pub fn apply(
+    m: MetaTarget<'_>,
+    ev: &AgentDockEvent,
+    history: &mut Vec<MetricPoint>,
+    latest: bool,
+    session_ended: bool,
+) {
     let p = &ev.payload;
     if latest {
         *m.last_event_at = Some(ev.timestamp.clone());
@@ -130,12 +155,23 @@ pub fn apply(m: MetaTarget<'_>, ev: &AgentDockEvent, history: &mut Vec<MetricPoi
                 if let Some(s) = m.subagents.iter_mut().find(|s| s.agent_id == id) {
                     s.agent_type = s.agent_type.take().or(ty.clone());
                 } else {
+                    // Stop already received (stop-before-start): finished, not running.
+                    let stop = m
+                        .orphan_stops
+                        .iter()
+                        .position(|o| o.agent_id == id)
+                        .map(|i| m.orphan_stops.remove(i));
+                    let (state, ended_at) = match stop {
+                        Some(o) => ("COMPLETED", Some(o.at)),
+                        None if session_ended => ("UNKNOWN", None),
+                        None => ("RUNNING", None),
+                    };
                     m.subagents.push(SubagentInfo {
                         agent_id: id.clone(),
                         agent_type: ty.clone(),
                         started_at: ev.timestamp.clone(),
-                        ended_at: None,
-                        state: "RUNNING".into(),
+                        ended_at,
+                        state: state.into(),
                         last_activity: None,
                         tool_calls: 0,
                     });
@@ -150,8 +186,17 @@ pub fn apply(m: MetaTarget<'_>, ev: &AgentDockEvent, history: &mut Vec<MetricPoi
                 if let Some(s) = m.subagents.iter_mut().find(|s| s.agent_id == id) {
                     s.ended_at = Some(ev.timestamp.clone());
                     s.state = "COMPLETED".into();
+                } else if !m.orphan_stops.iter().any(|o| o.agent_id == id) {
+                    // A stop without a recorded start is not turned into a sub-agent,
+                    // only remembered (bounded) in case its start arrives late.
+                    m.orphan_stops.push(OrphanStop {
+                        agent_id: id,
+                        at: ev.timestamp.clone(),
+                    });
+                    if m.orphan_stops.len() > MAX_ORPHAN_STOPS {
+                        m.orphan_stops.remove(0);
+                    }
                 }
-                // A stop without a recorded start is not turned into a sub-agent.
             }
         }
         types::AGENT_TOOL_STARTED | types::AGENT_TOOL_COMPLETED => {
@@ -317,6 +362,8 @@ mod tests {
         plan: Option<PlanInfo>,
         tools: u64,
         hist: Vec<MetricPoint>,
+        orphans: Vec<OrphanStop>,
+        ended: bool,
     }
     impl M {
         fn new() -> Self {
@@ -330,6 +377,8 @@ mod tests {
                 plan: None,
                 tools: 0,
                 hist: vec![],
+                orphans: vec![],
+                ended: false,
             }
         }
         fn feed(&mut self, ty: &str, payload: Value, ts: &str) {
@@ -356,10 +405,12 @@ mod tests {
                     training: &mut self.tr,
                     plan: &mut self.plan,
                     tool_calls: &mut self.tools,
+                    orphan_stops: &mut self.orphans,
                 },
                 &ev,
                 &mut self.hist,
                 latest,
+                self.ended,
             );
         }
     }
@@ -422,6 +473,46 @@ mod tests {
             false,
         );
         assert_eq!(m.subs[0].state, "COMPLETED");
+    }
+
+    #[test]
+    fn late_subagent_start_after_stop_or_end_is_not_running() {
+        let mut m = M::new();
+        // Stop delivered before its start (same lifecycle).
+        m.feed(
+            types::AGENT_SUBAGENT_STOPPED,
+            json!({"agent_id": "a1"}),
+            "2026-01-01T00:00:05Z",
+        );
+        assert!(m.subs.is_empty(), "stray stop invents no sub-agent");
+        m.feed_as(
+            types::AGENT_SUBAGENT_STARTED,
+            json!({"agent_id": "a1", "agent_type": "Explore"}),
+            "2026-01-01T00:00:02Z",
+            false,
+        );
+        assert_eq!(m.subs.len(), 1);
+        assert_eq!(m.subs[0].state, "COMPLETED");
+        assert_eq!(m.subs[0].ended_at.as_deref(), Some("2026-01-01T00:00:05Z"));
+        assert!(m.orphans.is_empty());
+        // Start delivered after the session ended: UNKNOWN, not RUNNING.
+        m.ended = true;
+        m.feed_as(
+            types::AGENT_SUBAGENT_STARTED,
+            json!({"agent_id": "a2"}),
+            "2026-01-01T00:00:03Z",
+            false,
+        );
+        assert_eq!(m.subs[1].state, "UNKNOWN");
+        // Orphan stops are bounded.
+        for i in 0..(MAX_ORPHAN_STOPS + 10) {
+            m.feed(
+                types::AGENT_SUBAGENT_STOPPED,
+                json!({"agent_id": format!("ghost-{i}")}),
+                "2026-01-01T00:00:06Z",
+            );
+        }
+        assert_eq!(m.orphans.len(), MAX_ORPHAN_STOPS);
     }
 
     #[test]

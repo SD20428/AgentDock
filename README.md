@@ -3,7 +3,10 @@
 Desktop dashboard (Tauri 2 + Rust + React) that shows the state of terminal jobs — PowerShell,
 CMD, WSL — without having to look at the terminal. Product requirements: [`PRDV1.md`](PRDV1.md).
 
-Status (Windows 11, tested): Phase 0–2 plus
+## Status
+
+Features (all implemented):
+* **Phase 0–2** — terminal sessions (PTY/pipe), state engine, projects, WSL, CPU/RAM,
 * **Session Supervisor** — sessions run in a background process; the GUI can close/crash/restart and re-attach,
 * **Claude Code hooks** — observed Claude sessions, sub-agent tree, waiting-for-input/approval states,
 * **Codex `exec --json`** and **training JSONL** adapters (determinate progress, loss/accuracy charts, ETA estimate),
@@ -11,6 +14,23 @@ Status (Windows 11, tested): Phase 0–2 plus
 * **Training CSV / TensorBoard** log adapters (file follow, no TensorFlow dependency),
 * **Workspace Safety** — Git worktree list/create/remove (non-destructive), per-worktree sessions,
   conflict-risk display, safe stop warning; event log export (JSONL) and deletion.
+
+Verification differs per feature and platform — "implemented" is not "verified on Windows":
+
+| Area | Implemented | Windows 11 verified (round) | Headless Linux verified (round) |
+|---|---|---|---|
+| Phase 0–2 terminal / state / WSL / resources | yes | yes — GUI E2E (1) | core only (3–5) |
+| Supervisor, Claude hooks, Codex, training JSONL, notifications | yes | yes — GUI E2E + real Claude Code (2); toasts not visually confirmed, real Codex CLI **not** | core only (3–5) |
+| Training CSV / TensorBoard, Workspace Safety, log export/delete | yes | **no** (developed headless) | yes (3) |
+| Review fixes: masking, runtime file 0600, ignored events, observed restart | yes | **no** | yes (4) |
+| Review fixes: project attribution, lifecycle metadata, restore, reconnect, supervisor lock, RPC limits | yes | **no** | yes (5) |
+
+"Windows 11 verified" refers to the code of that round. No round after round 2 ran on Windows, so the
+**latest commit has not been built or tested on Windows** (GUI, tray, toasts, installer, Windows-only tests).
+
+Rounds and exact results: [docs/TEST_PLAN.md](docs/TEST_PLAN.md). Open review items:
+[docs/REVIEW_STATUS_AND_ACTIONS_2026-11-06.md](docs/REVIEW_STATUS_AND_ACTIONS_2026-11-06.md).
+Release gates: [docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md).
 
 See [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md).
 

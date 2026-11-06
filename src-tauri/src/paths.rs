@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 pub const APP_IDENTIFIER: &str = "dev.agentdock.app";
 pub const RUNTIME_FILE: &str = "supervisor.json";
 pub const DB_FILE: &str = "agentdock.db";
+/// Held (OS file lock) by the one supervisor that owns a data directory.
+pub const LOCK_FILE: &str = "supervisor.lock";
 
 pub fn data_dir() -> PathBuf {
     if let Some(d) = std::env::var_os("AGENTDOCK_DATA_DIR") {
@@ -130,6 +132,34 @@ pub fn write_runtime(dir: &Path, info: &RuntimeInfo) -> std::io::Result<()> {
     result
 }
 
+/// Exclusive ownership of a data directory by one supervisor process.
+///
+/// An OS file lock (`flock` on Unix, `LockFileEx` on Windows) on
+/// `supervisor.lock`, held for the lifetime of the returned value. The OS
+/// releases it when the process ends — also on a crash or kill — so a lock
+/// is never stale; the file itself may stay on disk and is simply reused.
+pub struct InstanceLock {
+    _file: std::fs::File,
+}
+
+/// Try to become the owner of `dir` (which must exist). `Ok(None)` = another
+/// process holds it.
+pub fn try_lock_instance(dir: &Path) -> std::io::Result<Option<InstanceLock>> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(dir.join(LOCK_FILE))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(InstanceLock { _file: file })),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
 /// Remove the runtime file only if it still belongs to `pid`.
 pub fn clear_runtime(dir: &Path, pid: u32) {
     if read_runtime(dir).is_some_and(|r| r.pid == pid) {
@@ -164,6 +194,21 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .filter(|n| n.ends_with(".tmp"))
             .collect()
+    }
+
+    #[test]
+    fn instance_lock_is_exclusive_and_released_on_drop() {
+        let dir = tmp_base();
+        let first = try_lock_instance(&dir).unwrap();
+        assert!(first.is_some());
+        // A second open file description (as another process would use) is refused.
+        assert!(try_lock_instance(&dir).unwrap().is_none());
+        drop(first);
+        assert!(
+            try_lock_instance(&dir).unwrap().is_some(),
+            "released on drop"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

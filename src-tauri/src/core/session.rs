@@ -28,10 +28,14 @@ use crate::core::event::{
     now_rfc3339, parse_timestamp, sources, types, AgentDockEvent, Confidence,
 };
 use crate::core::event_bus::{BusMessage, EventBus};
-use crate::core::meta::{self, MetaTarget, MetricPoint, PlanInfo, SubagentInfo, TrainingInfo};
+use crate::core::meta::{
+    self, MetaTarget, MetricPoint, OrphanStop, PlanInfo, SubagentInfo, TrainingInfo,
+};
 use crate::core::notify::NotificationManager;
 use crate::core::process::{Killer, OutputMsg, ProcessManager, PtyMaster, Stream};
-use crate::core::state::{ApplyOutcome, Freshness, SessionState, StateEngine, Transition};
+use crate::core::state::{
+    ApplyOutcome, Freshness, RestoredState, SessionState, StateEngine, Transition,
+};
 use crate::security::{mask_json, mask_secrets, strip_ansi};
 use crate::storage::StorageManager;
 
@@ -259,6 +263,15 @@ pub struct SessionSnapshot {
     /// supervisor restarts through the stored snapshot).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lifecycle_started_at: Option<String>,
+    /// Time of the last event the state engine applied (its stale-detection floor).
+    /// Differs from `last_event_at` (latest metadata update): an older terminal
+    /// event can still be applied without moving the floor back. Restored after a
+    /// supervisor restart; snapshots without it fall back to `last_event_at`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_applied_event_at: Option<String>,
+    /// Sub-agent stops received before their start (bounded; internal).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub orphan_subagent_stops: Vec<OrphanStop>,
 }
 
 pub type OutputSink = Box<dyn Fn(String) -> bool + Send + Sync>;
@@ -621,6 +634,10 @@ impl SessionManager {
             meta.state_reason = t.reason.clone();
             meta.exit_code = t.exit_code.or(meta.exit_code);
             meta.progress = t.progress;
+            if let Some(at) = t.last_event_time() {
+                meta.last_applied_event_at =
+                    Some(at.to_rfc3339_opts(chrono::SecondsFormat::Micros, false));
+            }
         }
         if meta.kind == "managed" {
             meta.output_bytes = s.total_bytes.load(Ordering::Relaxed);
@@ -672,6 +689,7 @@ impl SessionManager {
             Some("training") => "Training".to_string(),
             _ => ev.source.clone(),
         };
+        let from_storage = stored.is_some();
         let snap = stored.unwrap_or_else(|| {
             let dir_name = cwd.as_deref().and_then(|c| {
                 c.replace('\\', "/")
@@ -730,29 +748,40 @@ impl SessionManager {
                 adapter: Some(ev.source.clone()),
                 adapter_errors: 0,
                 lifecycle_started_at: None,
+                last_applied_event_at: None,
+                orphan_subagent_stops: vec![],
             }
         });
         {
             let mut eng = self.inner.engine.lock().unwrap();
             if eng.get(&ev.session_id).is_none() {
-                if snap.live {
-                    eng.register(&ev.session_id);
-                } else {
+                let lifecycle_start = snap
+                    .lifecycle_started_at
+                    .as_deref()
+                    .and_then(parse_timestamp);
+                if from_storage {
+                    // Supervisor restart: continue exactly where the stored snapshot
+                    // stopped (state, progress, stale floor, lifecycle floor).
                     eng.restore(
                         &ev.session_id,
-                        snap.state,
-                        snap.confidence,
-                        &snap.state_reason,
-                        snap.exit_code,
+                        RestoredState {
+                            state: snap.state,
+                            confidence: snap.confidence,
+                            reason: snap.state_reason.clone(),
+                            exit_code: snap.exit_code,
+                            progress: snap.progress,
+                            last_event_time: snap
+                                .last_applied_event_at
+                                .as_deref()
+                                .or(snap.last_event_at.as_deref())
+                                .and_then(parse_timestamp),
+                            lifecycle_start,
+                        },
                     );
+                } else {
+                    eng.register(&ev.session_id);
+                    eng.set_lifecycle_start(&ev.session_id, lifecycle_start);
                 }
-                // A resumed lifecycle keeps ignoring the previous one after a restart.
-                eng.set_lifecycle_start(
-                    &ev.session_id,
-                    snap.lifecycle_started_at
-                        .as_deref()
-                        .and_then(parse_timestamp),
-                );
             }
         }
         let entry = Arc::new(Entry::new(snap, 0, None));
@@ -800,6 +829,44 @@ impl SessionManager {
         m.ended_at = None;
         m.started_at = Some(ev.timestamp.clone());
         m.lifecycle_started_at = start.map(|_| ev.timestamp.clone());
+        // A new lifecycle is a new run: per-run metadata starts empty. Identity
+        // (name, agent, cwd, project) is kept; history stays in the event log.
+        m.exit_code = None;
+        m.error = None;
+        m.subagents.clear();
+        m.orphan_subagent_stops.clear();
+        m.plan = None;
+        m.tool_calls = 0;
+        m.training = None;
+        drop(m);
+        e.metrics.lock().unwrap().clear();
+    }
+
+    /// Project of an event that does not name one: the project of its session
+    /// (in memory, else stored), or for a new session the registered project
+    /// containing `payload.cwd`. An explicit `project_id` is never replaced, and an
+    /// existing session's attribution is not re-resolved (event and session agree).
+    fn attribute_project(&self, ev: &mut AgentDockEvent) {
+        if ev.project_id.is_some() || ev.session_id == "system" {
+            return;
+        }
+        if let Ok(e) = self.get(&ev.session_id) {
+            ev.project_id = e.meta.lock().unwrap().project_id.clone();
+            return;
+        }
+        if let Ok(Some(s)) = self.inner.storage.get_session(&ev.session_id) {
+            ev.project_id = s.project_id;
+            return;
+        }
+        let cwd = ev.payload.get("cwd").and_then(|v| v.as_str());
+        ev.project_id = cwd.and_then(|c| {
+            self.inner
+                .resolver
+                .read()
+                .unwrap()
+                .as_ref()
+                .and_then(|r| r(c))
+        });
     }
 
     /// Single entry point for every event: mask -> persist -> state engine -> metadata -> bus.
@@ -807,6 +874,9 @@ impl SessionManager {
         // Secrets are removed before the event reaches storage, the bus, metadata
         // or notifications — for every source (core, adapters, ingest_event).
         mask_json(&mut ev.payload);
+        // Decide the project before storing, so project queries, exports and log
+        // deletion see the same attribution as the session snapshot.
+        self.attribute_project(&mut ev);
         match self.inner.storage.insert_event(&ev) {
             Ok(false) => return ApplyOutcome::Duplicate,
             Ok(true) => {}
@@ -819,19 +889,38 @@ impl SessionManager {
                 self.restart_if_resumed(&ev, e);
             }
         }
-        let (freshness, outcome) = {
+        let (freshness, outcome, before, ended) = {
             let mut eng = self.inner.engine.lock().unwrap();
             let f = eng.freshness(&ev);
-            (f, eng.apply(&ev))
+            let before = eng.get(&ev.session_id).map(|t| t.state);
+            let out = eng.apply(&ev);
+            let ended = eng
+                .get(&ev.session_id)
+                .is_some_and(|t| t.state.is_terminal());
+            (f, out, before, ended)
         };
-        if let Some(e) = &entry {
+        // DISCONNECTED observed session (supervisor restarted while it ran): an
+        // activity event newer than everything applied before proves it is still
+        // reported, so state and `live` recover together (never RUNNING + !live).
+        // Terminal sessions, stale events (older than the restored floor) and
+        // managed sessions (their process cannot be re-attached) are not reconnected.
+        let reconnected = observed
+            && before == Some(SessionState::Disconnected)
+            && freshness == Freshness::Current
+            && matches!(&outcome, ApplyOutcome::Changed(tr)
+                if !tr.to.is_terminal() && tr.to != SessionState::Disconnected);
+        // Events of a previous lifecycle stay in the event log only.
+        let entry_meta = entry
+            .as_ref()
+            .filter(|_| freshness != Freshness::PreviousLifecycle);
+        if let Some(e) = entry_meta {
             let ignored = matches!(outcome, ApplyOutcome::Ignored(_));
             let terminal = meta::is_terminal_event(&ev.event_type);
             // Only events the engine accepted as current update "latest value" metadata.
             // Terminal reports that arrive right after the state already ended
             // (process.exited → session.stopped) still describe the current end.
             let latest = match freshness {
-                Freshness::PreviousLifecycle => false,
+                Freshness::PreviousLifecycle => false, // filtered out above
                 Freshness::Stale => terminal && !ignored,
                 Freshness::Current => !ignored || terminal,
             };
@@ -848,14 +937,20 @@ impl SessionManager {
                     training: &mut m.training,
                     plan: &mut m.plan,
                     tool_calls: &mut m.tool_calls,
+                    orphan_stops: &mut m.orphan_subagent_stops,
                 },
                 &ev,
                 &mut hist,
                 latest,
+                ended,
             );
             if observed && terminal && latest {
                 m.live = false;
                 m.ended_at = Some(ev.timestamp.clone());
+            }
+            if reconnected {
+                m.live = true;
+                m.ended_at = None;
             }
         }
         self.inner.bus.publish(BusMessage::Event(ev.clone()));
@@ -993,6 +1088,8 @@ impl SessionManager {
             adapter: adapter_id.clone(),
             adapter_errors: 0,
             lifecycle_started_at: None,
+            last_applied_event_at: None,
+            orphan_subagent_stops: vec![],
         };
         let max = self.inner.settings.read().unwrap().output_buffer_bytes;
         // CSV and TensorBoard logs are read from the file only; stdout stays a

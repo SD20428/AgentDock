@@ -28,6 +28,27 @@ fn idle_limit() -> Duration {
 
 /// Run the supervisor in the current process. Returns the exit code.
 pub fn run(data_dir: PathBuf) -> i32 {
+    // Owner-only data folder (Unix 0700) before the lock, the DB and the token
+    // file are created in it.
+    if let Err(e) = paths::ensure_private_dir(&data_dir) {
+        eprintln!("[agentdock] data dir: {e}");
+        return 1;
+    }
+    // Ownership of the data directory is taken before the core (and with it the
+    // DB, orphan marking and the hook receiver) is initialised, and held until
+    // this function returns.
+    let _lock = match acquire_ownership(&data_dir) {
+        Ok(Some(l)) => l,
+        Ok(None) => {
+            eprintln!("[agentdock] supervisor already running");
+            return 0;
+        }
+        Err(e) => {
+            eprintln!("[agentdock] cannot lock data dir: {e}");
+            return 1;
+        }
+    };
+    // A supervisor of an older build (without the lock) may still be serving.
     if runtime_alive(&data_dir).is_some() {
         eprintln!("[agentdock] supervisor already running");
         return 0;
@@ -43,11 +64,6 @@ pub fn run(data_dir: PathBuf) -> i32 {
             return 1;
         }
     };
-    // Owner-only data folder (Unix 0700) before the DB and the token file are created in it.
-    if let Err(e) = paths::ensure_private_dir(&data_dir) {
-        eprintln!("[agentdock] data dir: {e}");
-        return 1;
-    }
     rt.block_on(async move {
         let core = match AppCore::new(Some(&data_dir.join(paths::DB_FILE))) {
             Ok(c) => Arc::new(c),
@@ -122,6 +138,23 @@ pub fn run(data_dir: PathBuf) -> i32 {
         paths::clear_runtime(&data_dir, std::process::id());
         0
     })
+}
+
+/// Take the data-directory lock. While another process holds it, wait up to a
+/// few seconds: the holder may be a supervisor that is just shutting down (it
+/// clears its runtime file before the process ends) — e.g. when an outdated one
+/// is replaced. Gives up as soon as a live supervisor answers.
+fn acquire_ownership(data_dir: &Path) -> std::io::Result<Option<paths::InstanceLock>> {
+    let t0 = Instant::now();
+    loop {
+        if let Some(l) = paths::try_lock_instance(data_dir)? {
+            return Ok(Some(l));
+        }
+        if runtime_alive(data_dir).is_some() || t0.elapsed() >= Duration::from_secs(5) {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// Start a supervisor for `data_dir` unless one is already running, and

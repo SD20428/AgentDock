@@ -1,0 +1,60 @@
+# Two separate jobs on purpose (docs/TEST_PLAN.md, "CI job split"):
+# a green linux-headless job says nothing about Windows — the Windows-only
+# integration tests compile to 0 tests there.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  linux-headless:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Rust format
+        working-directory: src-tauri
+        run: cargo fmt --check
+      - name: Rust clippy (headless)
+        working-directory: src-tauri
+        run: cargo clippy --no-default-features --all-targets -- -D warnings
+      - name: Rust tests (headless core, supervisor, adapters)
+        working-directory: src-tauri
+        run: cargo test --no-default-features
+      - name: Frontend
+        run: |
+          npm ci
+          npm test
+          npm run build
+
+  windows-gui:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Frontend
+        run: |
+          npm ci
+          npm test
+      - name: Rust clippy (gui)
+        working-directory: src-tauri
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Rust tests (gui feature, Windows-only integration tests with ConPTY)
+        working-directory: src-tauri
+        run: cargo test
+      - name: Release build (no installer)
+        run: npx tauri build --no-bundle

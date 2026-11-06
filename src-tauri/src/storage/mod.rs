@@ -56,6 +56,17 @@ pub struct StorageManager {
     conn: Mutex<Connection>,
 }
 
+/// Event filter shared by query, export and deletion (`?1` session, `?2` project).
+///
+/// Project attribution: an event belongs to project P when its `project_id` is
+/// P, or when it has no `project_id` and its session's snapshot belongs to P.
+/// The second rule covers rows stored before `SessionManager::dispatch` filled
+/// in the project (and any producer that omits it). An explicit `project_id` of
+/// another project is never re-attributed. Events of sessions that belong to no
+/// project (unregistered cwd) only match unfiltered queries.
+const EVENT_FILTER: &str = "(?1 IS NULL OR session_id = ?1) AND (?2 IS NULL OR project_id = ?2
+     OR (project_id IS NULL AND session_id IN (SELECT id FROM sessions WHERE project_id = ?2)))";
+
 const MIGRATION_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS events (
@@ -224,12 +235,11 @@ impl StorageManager {
         limit: u32,
     ) -> Result<Vec<AgentDockEvent>> {
         let c = self.conn.lock().unwrap();
-        let mut stmt = c.prepare(
+        let mut stmt = c.prepare(&format!(
             "SELECT event_id, schema_version, timestamp, host_id, project_id, session_id, parent_session_id, source, event_type, confidence, payload
-             FROM events
-             WHERE (?1 IS NULL OR session_id = ?1) AND (?2 IS NULL OR project_id = ?2)
-             ORDER BY timestamp DESC, rowid DESC LIMIT ?3",
-        )?;
+             FROM events WHERE {EVENT_FILTER}
+             ORDER BY timestamp DESC, rowid DESC LIMIT ?3"
+        ))?;
         let rows = stmt
             .query_map(params![session_id, project_id, limit], Self::row_to_event)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -455,7 +465,9 @@ impl StorageManager {
     ) -> Result<usize> {
         let mut c = self.conn.lock().unwrap();
         let tx = c.transaction()?;
-        // Transitions have no project column: delete those of the project's sessions.
+        // Transitions have no project column: delete those of the sessions that
+        // belong to the project (by snapshot or by explicitly attributed events).
+        // Evaluated before the events are deleted.
         tx.execute(
             "DELETE FROM state_transitions WHERE (?1 IS NULL OR session_id = ?1)
                AND (?2 IS NULL OR session_id IN (SELECT DISTINCT session_id FROM events WHERE project_id = ?2)
@@ -463,7 +475,7 @@ impl StorageManager {
             params![session_id, project_id],
         )?;
         let n = tx.execute(
-            "DELETE FROM events WHERE (?1 IS NULL OR session_id = ?1) AND (?2 IS NULL OR project_id = ?2)",
+            &format!("DELETE FROM events WHERE {EVENT_FILTER}"),
             params![session_id, project_id],
         )?;
         tx.commit()?;
@@ -479,12 +491,11 @@ impl StorageManager {
         out: &mut dyn std::io::Write,
     ) -> Result<usize> {
         let c = self.conn.lock().unwrap();
-        let mut stmt = c.prepare(
+        let mut stmt = c.prepare(&format!(
             "SELECT event_id, schema_version, timestamp, host_id, project_id, session_id, parent_session_id, source, event_type, confidence, payload
-             FROM events
-             WHERE (?1 IS NULL OR session_id = ?1) AND (?2 IS NULL OR project_id = ?2)
-             ORDER BY timestamp ASC, rowid ASC",
-        )?;
+             FROM events WHERE {EVENT_FILTER}
+             ORDER BY timestamp ASC, rowid ASC"
+        ))?;
         let mut rows = stmt.query(params![session_id, project_id])?;
         let mut n = 0;
         while let Some(r) = rows.next()? {
