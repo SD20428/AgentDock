@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
 import { api, errorText } from "../services/api";
 import { useApp } from "../stores/AppStore";
-import type { AdapterId, ProjectInfo, ShellKind, ShellOption, WorktreeView } from "../types";
+import { CATEGORIES, CATEGORY_LABEL } from "../lib/sessionFilter";
+import type { AdapterId, ProjectInfo, SessionCategory, ShellKind, ShellOption, WorktreeView } from "../types";
 
 const key = (s: ShellKind) => (s.type === "wsl" ? `wsl:${s.distro ?? ""}` : s.type);
 
@@ -21,6 +22,7 @@ export function NewSessionForm({ projects = [], defaultProjectId = null, onCreat
   const [cwd, setCwd] = useState("");
   const [projectId, setProjectId] = useState<string>(defaultProjectId ?? "");
   const [mode, setMode] = useState<"" | AdapterId>("");
+  const [category, setCategory] = useState<"" | SessionCategory>("");
   const [logFile, setLogFile] = useState("");
   const [worktrees, setWorktrees] = useState<WorktreeView[]>([]);
   const [busy, setBusy] = useState(false);
@@ -64,6 +66,7 @@ export function NewSessionForm({ projects = [], defaultProjectId = null, onCreat
         project_id: projectId || null,
         adapter: mode || null,
         log_file: isTraining && logFile ? logFile : null,
+        category: category || null,
       });
       upsertSession(s);
       setCommand("");
@@ -165,7 +168,15 @@ export function NewSessionForm({ projects = [], defaultProjectId = null, onCreat
         </div>
       )}
       {!compact && (
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3">
+          <select className={input} value={category} onChange={(e) => setCategory(e.target.value as typeof category)} name="category" title="세션 범주 (표시·관리용)">
+            <option value="">범주: 자동 (모드·어댑터 기준)</option>
+            {CATEGORIES.map((c) => (
+              <option key={c} value={c}>
+                범주: {CATEGORY_LABEL[c]}
+              </option>
+            ))}
+          </select>
           <button type="submit" disabled={busy || shells.length === 0} className="rounded-md bg-sky-600 px-4 py-1.5 text-sm font-medium text-white hover:bg-sky-500 disabled:opacity-50">
             {busy ? "시작 중…" : "세션 시작"}
           </button>

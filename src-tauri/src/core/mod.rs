@@ -1,8 +1,10 @@
 //! AgentDock Rust Core. Independent of Tauri so it can be tested headless and
 //! later moved into a standalone Session Supervisor process.
 
+pub mod category;
 pub mod event;
 pub mod event_bus;
+pub mod logbook;
 pub mod meta;
 pub mod notify;
 pub mod process;

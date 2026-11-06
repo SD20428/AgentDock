@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import { ProgressRing } from "../components/ProgressRing";
 import { AgentTimeline, SubagentTree, TrainingPanel } from "../components/AgentViews";
 import { LogActions } from "../components/LogActions";
@@ -8,54 +8,215 @@ import { useNow } from "../hooks/useNow";
 import { STATE_LABEL, formatBytes, formatDateTime, formatDuration, formatTime, sessionElapsed } from "../lib/status";
 import { api, errorText } from "../services/api";
 import { useApp } from "../stores/AppStore";
-import type { AgentDockEvent, SessionSnapshot, TransitionRecord } from "../types";
+import {
+  ALL_FILTER,
+  CATEGORIES,
+  CATEGORY_LABEL,
+  STATUS_FILTER_LABEL,
+  categoryCounts,
+  categoryOf,
+  filterForSelection,
+  filterSessions,
+  selectionAfterFilter,
+  type SessionFilter,
+  type StatusFilter,
+} from "../lib/sessionFilter";
+import type { AgentDockEvent, HookStatus, ProjectInfo, SessionCategory, SessionSnapshot, TransitionRecord } from "../types";
 
 // xterm.js is only loaded when a terminal panel is opened.
 const TerminalView = lazy(() => import("../components/TerminalView").then((m) => ({ default: m.TerminalView })));
 
 export function Sessions() {
   const { sessions, selectedSessionId, navigate } = useApp();
+  const [filter, setFilter] = useState<SessionFilter>(ALL_FILTER);
+  const [projects, setProjects] = useState<ProjectInfo[]>([]);
+  useEffect(() => {
+    api.listProjects().then(setProjects).catch(() => {});
+  }, []);
+
+  // A session selected from elsewhere (dashboard, training, notification…)
+  // must never be hidden by the filter: reset a filter that hides it.
+  useEffect(() => {
+    setFilter((f) => filterForSelection(sessions, f, selectedSessionId));
+    // Only when the selection changes, not on every snapshot update.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedSessionId]);
+
+  const visible = useMemo(() => filterSessions(sessions, filter), [sessions, filter]);
+  const counts = useMemo(() => categoryCounts(sessions, filter), [sessions, filter]);
   const selected = sessions.find((s) => s.id === selectedSessionId) ?? null;
 
+  // The user changed the filter: keep the selection if visible, else pick the first visible one.
+  const changeFilter = (patch: Partial<SessionFilter>) => {
+    const next = { ...filter, ...patch };
+    setFilter(next);
+    const id = selectionAfterFilter(filterSessions(sessions, next), selectedSessionId);
+    if (id !== selectedSessionId) navigate("sessions", id);
+  };
+
+  const tabs: Array<SessionCategory | "all"> = ["all", ...CATEGORIES];
+  const emptyText =
+    sessions.length === 0
+      ? "세션이 없습니다. Dashboard에서 새 세션을 시작하세요."
+      : `조건에 맞는 세션이 없습니다${filter.category !== "all" ? ` (${CATEGORY_LABEL[filter.category]})` : ""}. 필터를 바꾸거나 초기화하세요.`;
+
   return (
-    <div className="flex h-full min-h-0 gap-4">
-      <aside className="flex w-72 shrink-0 flex-col gap-1.5 overflow-y-auto pr-1">
-        {sessions.length === 0 && <div className="text-sm text-slate-500">세션이 없습니다. Dashboard에서 새 세션을 시작하세요.</div>}
-        {sessions.map((s) => (
-          <button
-            key={s.id}
-            type="button"
-            data-session-item={s.id}
-            onClick={() => navigate("sessions", s.id)}
-            className={`flex items-center gap-2.5 rounded-lg border px-2.5 py-2 text-left transition ${
-              s.id === selectedSessionId ? "border-sky-600 bg-slate-800" : "border-transparent hover:bg-slate-900"
-            }`}
-          >
-            <ProgressRing session={s} size={28} />
-            <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-1.5">
-                <ShellIcon shell={s.shell} agent={s.agent} />
-                <span className="truncate text-sm text-slate-200">{s.name}</span>
-              </div>
-              <div className="text-[11px] text-slate-500">
-                {STATE_LABEL[s.state]} · {formatTime(s.created_at)}
-              </div>
-            </div>
+    <div className="flex h-full min-h-0 flex-col gap-3">
+      <div className="flex flex-wrap items-center gap-2" data-session-filters>
+        <div className="flex flex-wrap gap-1" role="tablist">
+          {tabs.map((c) => (
+            <button
+              key={c}
+              type="button"
+              role="tab"
+              aria-selected={filter.category === c}
+              data-category-tab={c}
+              onClick={() => changeFilter({ category: c })}
+              className={`rounded-md px-2.5 py-1 text-sm ${filter.category === c ? "bg-slate-700 text-white" : "text-slate-400 hover:bg-slate-900"}`}
+            >
+              {c === "all" ? "전체" : CATEGORY_LABEL[c]} <span className="text-xs text-slate-500">{counts[c]}</span>
+            </button>
+          ))}
+        </div>
+        <select
+          className="ml-auto rounded-md border border-slate-700 bg-slate-950 px-2 py-1 text-sm text-slate-200"
+          value={filter.status}
+          onChange={(e) => changeFilter({ status: e.target.value as StatusFilter })}
+          data-status-filter
+        >
+          {(Object.keys(STATUS_FILTER_LABEL) as StatusFilter[]).map((k) => (
+            <option key={k} value={k}>
+              {STATUS_FILTER_LABEL[k]}
+            </option>
+          ))}
+        </select>
+        <select
+          className="rounded-md border border-slate-700 bg-slate-950 px-2 py-1 text-sm text-slate-200"
+          value={filter.project}
+          onChange={(e) => changeFilter({ project: e.target.value })}
+          data-project-filter
+        >
+          <option value="">모든 프로젝트</option>
+          <option value="none">프로젝트 없음</option>
+          {projects.map((p) => (
+            <option key={p.id} value={p.id}>
+              {p.name}
+            </option>
+          ))}
+        </select>
+        {(filter.category !== "all" || filter.status !== "all" || filter.project) && (
+          <button type="button" className="text-xs text-slate-400 hover:underline" onClick={() => changeFilter(ALL_FILTER)}>
+            초기화
           </button>
-        ))}
-      </aside>
-      <div className="min-w-0 flex-1">
-        {selected ? <SessionDetail key={selected.id} s={selected} /> : <div className="pt-10 text-center text-sm text-slate-500">왼쪽에서 세션을 선택하세요.</div>}
+        )}
+      </div>
+      {filter.category === "ai" && <HooksBanner />}
+      <div className="flex min-h-0 flex-1 gap-4">
+        <aside className="flex w-72 shrink-0 flex-col gap-1.5 overflow-y-auto pr-1" data-session-list>
+          {visible.length === 0 && <div className="text-sm text-slate-500" data-session-empty>{emptyText}</div>}
+          {visible.map((s) => (
+            <button
+              key={s.id}
+              type="button"
+              data-session-item={s.id}
+              onClick={() => navigate("sessions", s.id)}
+              className={`flex items-center gap-2.5 rounded-lg border px-2.5 py-2 text-left transition ${
+                s.id === selectedSessionId ? "border-sky-600 bg-slate-800" : "border-transparent hover:bg-slate-900"
+              }`}
+            >
+              <ProgressRing session={s} size={28} />
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1.5">
+                  <ShellIcon shell={s.shell} agent={s.agent} />
+                  <span className="truncate text-sm text-slate-200">{s.name}</span>
+                </div>
+                <div className="text-[11px] text-slate-500">
+                  {CATEGORY_LABEL[categoryOf(s)]} · {STATE_LABEL[s.state]} · {formatTime(s.created_at)}
+                </div>
+              </div>
+            </button>
+          ))}
+        </aside>
+        <div className="min-w-0 flex-1">
+          {selected ? <SessionDetail key={selected.id} s={selected} /> : <div className="pt-10 text-center text-sm text-slate-500">왼쪽에서 세션을 선택하세요.</div>}
+        </div>
       </div>
     </div>
   );
 }
 
+/** Claude Code hook / Codex collection state (how AI runs are observed). */
+function HooksBanner() {
+  const { navigate } = useApp();
+  const [hooks, setHooks] = useState<HookStatus | null>(null);
+  useEffect(() => {
+    api.claudeHooksStatus().then(setHooks).catch(() => {});
+  }, []);
+  const ok = hooks && hooks.installed_events.length > 0 && !hooks.outdated;
+  return (
+    <div className="flex flex-wrap items-center gap-3 rounded-lg border border-slate-800 bg-slate-900/60 px-3 py-2 text-xs" data-hooks-state={ok ? "installed" : "missing"}>
+      <span className="font-medium text-slate-200">Claude Code Hooks</span>
+      {hooks?.error ? (
+        <span className="text-rose-300">{hooks.error}</span>
+      ) : ok ? (
+        <span className="text-emerald-300">연결됨 ({hooks.installed_events.length}개 이벤트)</span>
+      ) : (
+        <span className="text-amber-300">{hooks?.outdated ? "실행 파일 경로가 바뀌어 다시 설치가 필요합니다" : "설치되지 않음"}</span>
+      )}
+      <span className="text-slate-500">Codex는 모드 "Codex — codex exec --json"으로 실행하면 이벤트로 수집합니다. 이벤트 없이 서브에이전트를 추정하지 않습니다.</span>
+      <button type="button" onClick={() => navigate("settings")} className="ml-auto rounded border border-slate-700 px-2 py-0.5 text-slate-300 hover:bg-slate-800">
+        연동 설정
+      </button>
+    </div>
+  );
+}
+
+/** Category selector: metadata only, never restarts or changes the process. */
+function CategoryControl({ s }: { s: SessionSnapshot }) {
+  const { upsertSession } = useApp();
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const change = async (value: string) => {
+    setBusy(true);
+    setError(null);
+    try {
+      upsertSession(await api.setSessionCategory(s.id, value === "auto" ? null : (value as SessionCategory)));
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <span className="inline-flex items-center gap-1.5">
+      <select
+        className="rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-xs text-slate-200"
+        value={s.category_source === "user" ? categoryOf(s) : "auto"}
+        disabled={busy}
+        onChange={(e) => change(e.target.value)}
+        data-category-select
+        title="범주 변경은 표시·관리용입니다. 실행 중인 프로세스·명령·어댑터는 바뀌지 않습니다."
+      >
+        <option value="auto">{s.category_source === "user" ? "자동으로 되돌리기 (근거로 다시 판단)" : `자동: ${CATEGORY_LABEL[categoryOf(s)]}`}</option>
+        {CATEGORIES.map((c) => (
+          <option key={c} value={c}>
+            {CATEGORY_LABEL[c]} (직접 지정)
+          </option>
+        ))}
+      </select>
+      {error && <span className="text-rose-300">{error}</span>}
+    </span>
+  );
+}
+
 function SessionDetail({ s }: { s: SessionSnapshot }) {
-  const { resource, dropSession, navigate } = useApp();
+  const { resource, dropSession, navigate, upsertSession } = useApp();
   const now = useNow(1000);
   const observed = s.kind === "observed";
-  const [showTerminal, setShowTerminal] = useState(s.live && !observed && !s.agent);
+  const [showTerminal, setShowTerminal] = useState(!observed && !s.agent);
+  // With the terminal open the details are collapsed so the terminal gets the height.
+  const [showInfo, setShowInfo] = useState(observed || !!s.agent);
+  const [restarting, setRestarting] = useState(false);
   const [events, setEvents] = useState<AgentDockEvent[]>([]);
   const [transitions, setTransitions] = useState<TransitionRecord[]>([]);
   const [error, setError] = useState<string | null>(null);
@@ -87,6 +248,19 @@ function SessionDetail({ s }: { s: SessionSnapshot }) {
       setError(errorText(e));
     }
   };
+  const restart = async () => {
+    setError(null);
+    setRestarting(true);
+    try {
+      const n = await api.restartSession(s.id);
+      upsertSession(n);
+      navigate("sessions", n.id);
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setRestarting(false);
+    }
+  };
   const remove = async () => {
     setError(null);
     try {
@@ -99,6 +273,7 @@ function SessionDetail({ s }: { s: SessionSnapshot }) {
   };
 
   const info: Array<[string, React.ReactNode]> = [
+    ["범주", <CategoryControl s={s} />],
     ["유형", s.kind === "managed" ? "Managed Session (입출력 관리)" : "Observed Session (읽기 전용)"],
     ["터미널", s.shell_label],
     ["명령", s.command ? <code className="break-all text-slate-200">{s.command}</code> : "대화형 셸"],
@@ -139,6 +314,14 @@ function SessionDetail({ s }: { s: SessionSnapshot }) {
           )}
         </div>
         <div className="flex shrink-0 gap-2">
+          <button
+            type="button"
+            data-action="toggle-info"
+            onClick={() => setShowInfo((v) => !v)}
+            className="rounded-md border border-slate-700 px-3 py-1.5 text-sm text-slate-200 hover:bg-slate-800"
+          >
+            {showInfo ? "세부 정보 접기" : "세부 정보"}
+          </button>
           {!observed && (
             <button
               type="button"
@@ -162,8 +345,9 @@ function SessionDetail({ s }: { s: SessionSnapshot }) {
       </header>
       {error && <div className="rounded bg-rose-950/60 px-3 py-1.5 text-sm text-rose-300">{error}</div>}
 
-      <div className={`grid min-h-0 flex-1 gap-4 ${showTerminal ? "grid-rows-[auto_minmax(260px,1fr)]" : "grid-rows-[auto_1fr]"}`}>
-        <div className="grid grid-cols-1 gap-4 xl:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
+      <div className={`grid min-h-0 flex-1 gap-4 ${showInfo ? (showTerminal ? "grid-rows-[minmax(0,auto)_minmax(320px,1fr)]" : "grid-rows-[auto_1fr]") : "grid-rows-[minmax(0,1fr)]"}`}>
+        {showInfo && (
+        <div className="grid min-h-0 grid-cols-1 gap-4 overflow-y-auto xl:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
           <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 rounded-xl border border-slate-800 bg-slate-900 p-4 text-sm">
             {info.map(([k, v]) => (
               <div key={k} className="contents">
@@ -199,9 +383,10 @@ function SessionDetail({ s }: { s: SessionSnapshot }) {
             </ol>
           </div>
         </div>
+        )}
         {showTerminal && !observed ? (
           <Suspense fallback={<div className="text-sm text-slate-500">터미널 로딩 중…</div>}>
-            <TerminalView sessionId={s.id} live={s.live} ioMode={s.io_mode} />
+            <TerminalView session={s} onRestart={restart} restarting={restarting} />
           </Suspense>
         ) : observed || s.agent ? (
           <div className="flex min-h-0 flex-col gap-3 overflow-y-auto rounded-xl border border-slate-800 bg-slate-900 p-4" data-agent-panel>

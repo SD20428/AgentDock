@@ -14,7 +14,8 @@ const ITEMS: Array<{ id: Page; label: string; icon: string; planned?: boolean }>
 export function Sidebar() {
   const { page, navigate, sessions } = useApp();
   const running = sessions.filter((s) => s.live).length;
-  const agents = sessions.filter((s) => s.live && (s.agent === "claude_code" || s.agent === "codex")).length;
+  // Agents is the definition library (no run count); Training counts running training sessions.
+  const training = sessions.filter((s) => s.live && s.category === "training").length;
   return (
     <nav className="flex w-56 shrink-0 flex-col border-r border-slate-800 bg-slate-950 px-3 py-4">
       <div className="mb-6 flex items-center gap-2 px-2">
@@ -41,7 +42,7 @@ export function Sidebar() {
               </svg>
               <span className="flex-1 text-left">{it.label}</span>
               {it.id === "sessions" && running > 0 && <span className="rounded-full bg-sky-600 px-1.5 text-[10px] font-semibold text-white">{running}</span>}
-              {it.id === "agents" && agents > 0 && <span className="rounded-full bg-[#c96442] px-1.5 text-[10px] font-semibold text-white">{agents}</span>}
+              {it.id === "training" && training > 0 && <span className="rounded-full bg-emerald-700 px-1.5 text-[10px] font-semibold text-white" title="실행 중인 학습 세션">{training}</span>}
               {it.planned && <span className="text-[10px] text-slate-600">예정</span>}
             </button>
           </li>

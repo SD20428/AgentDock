@@ -171,12 +171,32 @@ pub fn build_spawn(
                 ("PYTHONIOENCODING".into(), "utf-8".into()),
             ]
         } else {
-            vec![("AGENTDOCK".into(), "1".into())]
+            terminal_env(shell)
         },
         cols: cols.clamp(20, 500),
         rows: rows.clamp(5, 300),
         pipe,
     })
+}
+
+/// Environment of an interactive PTY session. The supervisor is usually started
+/// from a desktop launcher without `TERM`: without it, POSIX shells and TUIs fall
+/// back to a dumb terminal (no colours, `clear`/vim/less fail). The viewer is
+/// xterm.js, so advertise xterm-256color + truecolor, and a UTF-8 locale when the
+/// host has none (otherwise readline shows Korean input as escape sequences).
+fn terminal_env(shell: &ShellKind) -> Vec<(String, String)> {
+    let mut env = vec![("AGENTDOCK".to_string(), "1".to_string())];
+    if matches!(shell, ShellKind::Posix) {
+        env.push(("TERM".into(), "xterm-256color".into()));
+        env.push(("COLORTERM".into(), "truecolor".into()));
+        let has_locale = ["LC_ALL", "LC_CTYPE", "LANG"]
+            .iter()
+            .any(|k| std::env::var(k).is_ok_and(|v| !v.is_empty()));
+        if !has_locale {
+            env.push(("LANG".into(), "C.UTF-8".into()));
+        }
+    }
+    env
 }
 
 /// Convert a Windows path to the path seen inside WSL (`C:\x\y` -> `/mnt/c/x/y`).
@@ -334,6 +354,18 @@ mod tests {
             false
         )
         .is_err());
+    }
+
+    #[test]
+    fn posix_pty_advertises_terminal() {
+        let r = build_spawn(&ShellKind::Posix, None, None, 80, 24, false).unwrap();
+        assert!(r.args.is_empty(), "no command => interactive shell");
+        assert!(r.env.contains(&("TERM".into(), "xterm-256color".into())));
+        let r = build_spawn(&ShellKind::Posix, Some("true"), None, 80, 24, true).unwrap();
+        assert!(
+            !r.env.iter().any(|(k, _)| k == "TERM"),
+            "pipes are not terminals"
+        );
     }
 
     #[test]

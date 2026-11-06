@@ -6,6 +6,7 @@
 //! * `hook claude`: Claude Code hook forwarder (`hook`).
 
 pub mod adapters;
+pub mod assets;
 #[cfg(feature = "gui")]
 pub mod commands;
 pub mod core;

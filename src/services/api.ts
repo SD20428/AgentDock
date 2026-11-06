@@ -1,6 +1,13 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import type {
   AdapterInfo,
+  AgentAsset,
+  AssetInput,
+  AssetKind,
+  ImportOutcome,
+  SessionCategory,
+  SessionLogView,
+  SourceCandidate,
   AgentDockEvent,
   AppInfo,
   AppNotification,
@@ -20,6 +27,11 @@ import type {
   WslStatus,
 } from "../types";
 
+export interface OutputChunk {
+  data: string;
+  replay: boolean;
+}
+
 /** Every core call goes through the GUI process to the Session Supervisor. */
 export function rpc<T>(method: string, params: Record<string, unknown> = {}): Promise<T> {
   return invoke<T>("rpc", { method, params });
@@ -36,9 +48,26 @@ export const api = {
   removeSession: (id: string) => rpc<void>("remove_session", { id }),
   writeInput: (id: string, data: string) => rpc<void>("write_input", { id, data }),
   resizeSession: (id: string, cols: number, rows: number) => rpc<void>("resize_session", { id, cols, rows }),
-  /** Returns a key used to detach. */
-  attachOutput: (id: string, onChunk: (chunk: string) => void) => {
-    const channel = new Channel<string>();
+  restartSession: (id: string) => rpc<SessionSnapshot>("restart_session", { id }),
+  /** null = back to automatic. Metadata only; the process is untouched. */
+  setSessionCategory: (id: string, category: SessionCategory | null) => rpc<SessionSnapshot>("set_session_category", { id, category }),
+  sessionLog: (id: string, after: number, limit = 2000) => rpc<SessionLogView>("session_log", { id, after, limit }),
+  listAssets: (query?: string, kind?: AssetKind | "") => rpc<AgentAsset[]>("list_assets", { query: query ?? null, kind: kind || null }),
+  getAsset: (id: string) => rpc<AgentAsset>("get_asset", { id }),
+  createAsset: (asset: AssetInput) => rpc<AgentAsset>("create_asset", { asset }),
+  updateAsset: (id: string, asset: AssetInput) => rpc<AgentAsset>("update_asset", { id, asset }),
+  deleteAsset: (id: string) => rpc<boolean>("delete_asset", { id }),
+  importAssets: (path: string, mode: "copy" | "reference", projectId?: string | null) =>
+    rpc<ImportOutcome[]>("import_assets", { path, mode, project_id: projectId ?? null }),
+  refreshAsset: (id: string) => rpc<AgentAsset>("refresh_asset", { id }),
+  scanAssetSources: (projectId?: string | null) => rpc<SourceCandidate[]>("scan_asset_sources", { project_id: projectId ?? null }),
+  /**
+   * Stream terminal output. The first message (`replay: true`) is the current
+   * scrollback, possibly empty; later messages are live output. Returns a key
+   * used to detach.
+   */
+  attachOutput: (id: string, onChunk: (chunk: OutputChunk) => void) => {
+    const channel = new Channel<OutputChunk>();
     channel.onmessage = onChunk;
     return invoke<string>("attach_output", { id, channel });
   },

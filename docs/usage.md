@@ -66,8 +66,8 @@ WebView2 런타임이 필요하지만 Windows 11에는 기본으로 들어 있�
 | **Dashboard** | 요약(실행 중 세션, AI 에이전트, 사용자 개입 필요, CPU/RAM, 오류/경고), 새 세션 시작, 실행 중·최근 종료 세션 카드 |
 | **Projects** | 프로젝트 폴더 등록, Git 정보, Worktree 관리, 프로젝트 로그 |
 | **Sessions** | 모든 세션 목록과 상세 정보, 터미널, 입력, 중지, 상태 변경 타임라인 |
-| **Agents** | Claude Code·Codex 세션, 서브에이전트, 작업 이벤트 타임라인 |
-| **Training** | 학습 세션의 진행률, loss/accuracy 그래프, 남은 시간 추정 |
+| **Agents** | 재사용할 에이전트·서브에이전트 정의와 에이전트 도구(MCP 서버) 보관함 — 직접 작성하거나 로컬 파일에서 가져와 검색·열람·수정·삭제 (실행 이력은 Sessions) |
+| **Training** | 학습 범주 세션의 실시간 로그(출력·로그 파일, 검색·자동 스크롤·복사)와 보조 지표(진행률, loss/accuracy) |
 | **System Monitor** | 시스템 전체와 세션별 CPU·메모리, WSL 상태 |
 | **Event History** | 저장된 이벤트 검색, 내보내기, 삭제 |
 | **Settings** | 모니터링·알림·저장 설정, Claude Code 연동, 앱 정보, 종료 |
@@ -179,11 +179,11 @@ Git 프로젝트를 고르면 **작업 공간 (Git Worktree)** 패널이 나옵�
 
 Claude Code의 hooks 기능으로 상태를 받습니다.
 
-1. **Settings → Claude Code 연동 (Hooks)** (또는 Agents 페이지의 **연동 설정**)으로 갑니다.
+1. **Settings → Claude Code 연동 (Hooks)** (또는 Sessions의 **AI 에이전트** 탭에 있는 **연동 설정**)으로 갑니다.
 2. 변경 내용을 미리 보고, 동의에 체크한 뒤 **설치**를 누릅니다.
    - `~/.claude/settings.json`에 AgentDock hook이 추가됩니다.
    - 기존 설정과 hook은 그대로 두고, 바꾸기 전에 `settings.json.agentdock-backup-<시각>` 백업을 만듭니다.
-3. 이후 실행하는 Claude Code 세션이 **Agents**와 Dashboard에 나타납니다.
+3. 이후 실행하는 Claude Code 세션이 **Sessions → AI 에이전트**와 Dashboard에 나타납니다. 서브에이전트 트리와 작업 타임라인은 해당 세션 상세에 표시됩니다.
 
 표시되는 것:
 - 상태: 입력 대기, 실행 중, 승인 대기, 완료
@@ -211,7 +211,7 @@ Claude Code의 hooks 기능으로 상태를 받습니다.
 
 ## 8. 학습 모니터링
 
-학습 세션은 **Training**과 Dashboard에서 진행률, epoch/step, loss, accuracy, 그래프, 남은 시간 추정을 보여 줍니다.
+학습 세션은 **Training**에서 세션을 고르면 로그(프로세스 출력과 연결된 로그 파일)를 실시간으로 보여 주고, 진행률·epoch/step·loss·accuracy·그래프·남은 시간 추정은 보조 정보로 함께 표시합니다. 학습 어댑터로 실행한 세션은 자동으로, 그 밖의 세션은 Sessions에서 범주를 "학습"으로 바꾸면 Training에 나타납니다 (직접 지정한 범주가 우선). 로그는 Supervisor 메모리에 세션당 최대 5000줄·2MB까지 보관되며, Supervisor가 재시작되면 "출력 끝부분 저장" 설정으로 남긴 마스킹된 마지막 16KB만 볼 수 있습니다.
 
 ### Training JSONL
 

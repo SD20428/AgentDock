@@ -81,6 +81,93 @@ export interface SessionSnapshot {
   io_mode: "pty" | "pipe" | "none";
   adapter: string | null;
   adapter_errors: number;
+  /** Display category (separate from `agent` / `adapter`). */
+  category: SessionCategory;
+  /** "auto" = derived from adapter/agent/I-O mode, "user" = chosen by the user. */
+  category_source: "auto" | "user";
+}
+
+export type SessionCategory = "terminal" | "ai" | "training" | "uncategorized";
+
+export interface LogLine {
+  seq: number;
+  t: string;
+  source: "stdout" | "stderr" | "terminal" | "file" | "tensorboard" | "agentdock";
+  kind: "text" | "json" | "csv" | "metrics" | "notice";
+  text: string;
+  fields?: Record<string, unknown>;
+}
+
+export interface LogFileStatus {
+  path: string;
+  format: "jsonl" | "csv" | "tensorboard";
+  status: "waiting" | "ok" | "missing" | "read_error";
+  error: string | null;
+}
+
+export interface SessionLogView {
+  available: boolean;
+  live: boolean;
+  process_stream: string | null;
+  file: LogFileStatus | null;
+  lines: LogLine[];
+  partial: string | null;
+  first_seq: number;
+  next_seq: number;
+  gap: boolean;
+  dropped: number;
+  deduped: number;
+  retention: "memory" | "persisted_tail" | "none";
+  tail: string | null;
+}
+
+export type AssetKind = "agent" | "tool";
+export type AssetRuntime = "claude_code" | "codex" | "mcp" | "generic";
+
+export interface AgentAsset {
+  id: string;
+  kind: AssetKind;
+  name: string;
+  description: string;
+  runtime: AssetRuntime;
+  format: string;
+  content: string;
+  storage: "manual" | "copy" | "reference";
+  source_path: string | null;
+  source_item: string | null;
+  source_hash: string | null;
+  project_id: string | null;
+  meta: Record<string, unknown>;
+  created_at: string;
+  updated_at: string;
+  source_status: "manual" | "ok" | "changed" | "missing" | "unreadable" | "entry_missing";
+  source_error: string | null;
+  support: string;
+  agentdock_support: string;
+}
+
+export interface AssetInput {
+  kind?: AssetKind;
+  name?: string;
+  description?: string;
+  runtime?: AssetRuntime;
+  content?: string;
+  project_id?: string;
+}
+
+export interface ImportOutcome {
+  action: "created" | "updated" | "unchanged" | "error";
+  name: string | null;
+  asset_id: string | null;
+  message: string;
+}
+
+export interface SourceCandidate {
+  path: string;
+  exists: boolean;
+  format: string;
+  label: string;
+  scope: "project" | "user";
 }
 
 export interface SubagentInfo {
@@ -180,6 +267,8 @@ export interface SessionSpec {
   /** Log file (TensorBoard: file or log folder) followed while the session runs. */
   log_file?: string | null;
   log_format?: "jsonl" | "csv" | "tensorboard" | null;
+  /** Explicit category; omitted/null = automatic. */
+  category?: SessionCategory | null;
 }
 
 export type AdapterId = "codex_jsonl" | "training_jsonl" | "agentdock_jsonl" | "training_csv" | "training_tensorboard";

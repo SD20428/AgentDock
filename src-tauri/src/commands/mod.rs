@@ -33,7 +33,7 @@ pub struct Gui {
     exe: PathBuf,
     data_dir: PathBuf,
     client: RwLock<Option<Arc<RpcClient>>>,
-    channels: Mutex<HashMap<String, Channel<String>>>,
+    channels: Mutex<HashMap<String, Channel<Value>>>,
     /// session id -> live (managed process alive or observed session open)
     live: Mutex<HashMap<String, bool>>,
     status: Mutex<SupervisorStatus>,
@@ -76,14 +76,13 @@ impl Gui {
             match event {
                 "output" => {
                     let key = data.get("key").and_then(Value::as_str).unwrap_or_default();
-                    let chunk = data
-                        .get("chunk")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string();
+                    let msg = json!({
+                        "data": data.get("chunk").and_then(Value::as_str).unwrap_or_default(),
+                        "replay": data.get("replay").and_then(Value::as_bool).unwrap_or(false),
+                    });
                     let ch = gui.channels.lock().unwrap().get(key).cloned();
                     if let Some(ch) = ch {
-                        if ch.send(chunk).is_err() {
+                        if ch.send(msg).is_err() {
                             gui.channels.lock().unwrap().remove(key);
                         }
                     }
@@ -236,12 +235,13 @@ pub async fn rpc(gui: G<'_>, method: String, params: Option<Value>) -> Result<Va
     gui.call(&method, params.unwrap_or(json!({}))).await
 }
 
-/// Stream a session's output into a Channel. Returns the key to detach with.
+/// Stream a session's output into a Channel as `{data, replay}` messages; the
+/// first one (`replay: true`) is the scrollback. Returns the key to detach with.
 #[tauri::command]
 pub async fn attach_output(
     gui: G<'_>,
     id: String,
-    channel: Channel<String>,
+    channel: Channel<Value>,
 ) -> Result<String, String> {
     let key = uuid::Uuid::new_v4().to_string();
     gui.channels.lock().unwrap().insert(key.clone(), channel);

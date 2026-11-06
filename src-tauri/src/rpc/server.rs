@@ -323,15 +323,19 @@ async fn handle(stream: TcpStream, st: Arc<ServerState>) {
                         .to_string();
                     let ob = outbox.clone();
                     let k2 = key.clone();
+                    // The first sink call is the scrollback replay; the viewer
+                    // resets its screen for it and ignores the terminal's
+                    // answers to queries contained in old output.
+                    let first = std::sync::atomic::AtomicBool::new(true);
                     let attach_id = st
                         .core
                         .sessions
                         .attach_output(
                             &id,
                             Box::new(move |chunk| {
-                                let line =
-                                    json!({"event": "output", "data": {"key": k2, "chunk": chunk}})
-                                        .to_string();
+                                let replay = first.swap(false, Ordering::Relaxed);
+                                let line = json!({"event": "output", "data": {"key": k2, "chunk": chunk, "replay": replay}})
+                                    .to_string();
                                 if ob.has_room_for(OUTPUT_BUDGET) && ob.try_push(line) {
                                     return true;
                                 }

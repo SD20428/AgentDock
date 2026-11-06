@@ -35,7 +35,7 @@ function Shell() {
             <NotificationCenter />
           </div>
         </header>
-        <div className={`min-h-0 flex-1 px-6 py-5 ${page === "sessions" ? "overflow-hidden" : "overflow-y-auto"}`} data-page={page}>
+        <div className={`min-h-0 flex-1 px-6 py-5 ${page === "sessions" || page === "agents" || page === "training" ? "overflow-hidden" : "overflow-y-auto"}`} data-page={page}>
           {page === "dashboard" && <Dashboard />}
           {page === "projects" && <Projects />}
           {page === "sessions" && <Sessions />}

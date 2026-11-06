@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::adapters::{adapter_catalog, claude, claude_install, shell::available_shells};
+use crate::assets::{scan_sources, AssetInput, AssetLibrary};
 use crate::core::event::AgentDockEvent;
 use crate::core::session::SessionSpec;
 use crate::core::state::ApplyOutcome;
@@ -112,6 +113,10 @@ pub fn dispatch(
                     .map_err(|e| format!("invalid spec: {e}"))?;
             to_value(s.create_session(spec).map_err(|e| e.to_string())?)
         }
+        "restart_session" => to_value(
+            s.restart_session(&p_str(p, "id")?)
+                .map_err(|e| e.to_string())?,
+        ),
         "list_sessions" => to_value(s.list_sessions()),
         "get_session" => {
             let id = p_str(p, "id")?;
@@ -146,6 +151,54 @@ pub fn dispatch(
             Ok(Value::Null)
         }
         "session_output_text" => to_value(s.output_text(&p_str(p, "id")?)),
+        "set_session_category" => to_value(
+            s.set_category(&p_str(p, "id")?, p_opt(p, "category").as_deref())
+                .map_err(|e| e.to_string())?,
+        ),
+        "session_log" => {
+            let after = p.get("after").and_then(Value::as_u64).unwrap_or(0);
+            let limit = p.get("limit").and_then(Value::as_u64).unwrap_or(2000) as usize;
+            to_value(s.session_log(&p_str(p, "id")?, after, limit))
+        }
+        "list_assets" => to_value(
+            AssetLibrary::new(&core.storage)
+                .list(p_opt(p, "query").as_deref(), p_opt(p, "kind").as_deref())?,
+        ),
+        "get_asset" => to_value(AssetLibrary::new(&core.storage).get(&p_str(p, "id")?)?),
+        "create_asset" => {
+            let input: AssetInput =
+                serde_json::from_value(p.get("asset").cloned().unwrap_or(Value::Null))
+                    .map_err(|e| format!("invalid asset: {e}"))?;
+            to_value(AssetLibrary::new(&core.storage).create(input)?)
+        }
+        "update_asset" => {
+            let input: AssetInput =
+                serde_json::from_value(p.get("asset").cloned().unwrap_or(Value::Null))
+                    .map_err(|e| format!("invalid asset: {e}"))?;
+            to_value(AssetLibrary::new(&core.storage).update(&p_str(p, "id")?, input)?)
+        }
+        "delete_asset" => to_value(AssetLibrary::new(&core.storage).delete(&p_str(p, "id")?)?),
+        "import_assets" => to_value(AssetLibrary::new(&core.storage).import(
+            &p_str(p, "path")?,
+            p_opt(p, "mode").as_deref().unwrap_or("copy"),
+            p_opt(p, "project_id"),
+        )?),
+        "refresh_asset" => to_value(AssetLibrary::new(&core.storage).refresh(&p_str(p, "id")?)?),
+        "scan_asset_sources" => {
+            let project_path = match p_opt(p, "project_id").filter(|x| !x.is_empty()) {
+                Some(pid) => Some(
+                    core.storage
+                        .list_projects()
+                        .map_err(|e| e.to_string())?
+                        .into_iter()
+                        .find(|x| x.id == pid)
+                        .ok_or_else(|| format!("project not found: {pid}"))?
+                        .path,
+                ),
+                None => None,
+            };
+            to_value(scan_sources(project_path.as_deref()))
+        }
         "training_metrics" => to_value(s.training_metrics(&p_str(p, "session_id")?)),
         "list_events" => {
             let limit = p

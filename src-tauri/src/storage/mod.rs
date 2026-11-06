@@ -132,6 +132,23 @@ CREATE TABLE IF NOT EXISTS output_tails (
 );
 "#;
 
+/// v2: agent asset library + session categories (backfilled by `migrate_v2`).
+const MIGRATION_V2: &str = r#"
+CREATE TABLE IF NOT EXISTS agent_assets (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    name TEXT NOT NULL,
+    data TEXT NOT NULL,
+    source_key TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_assets_source ON agent_assets(source_key) WHERE source_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_assets_name ON agent_assets(name);
+"#;
+
+pub const DB_VERSION: &str = "2";
+
 impl StorageManager {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(dir) = path.parent() {
@@ -147,15 +164,118 @@ impl StorageManager {
         Self::init(Connection::open_in_memory()?)
     }
 
-    fn init(conn: Connection) -> Result<Self> {
+    fn init(mut conn: Connection) -> Result<Self> {
         conn.execute_batch(MIGRATION_V1)?;
         conn.execute(
             "INSERT OR IGNORE INTO schema_meta(key, value) VALUES('db_version', '1')",
             [],
         )?;
+        let version: String = conn.query_row(
+            "SELECT value FROM schema_meta WHERE key='db_version'",
+            [],
+            |r| r.get(0),
+        )?;
+        if version.parse::<u32>().unwrap_or(1) < 2 {
+            Self::migrate_v2(&mut conn)?;
+        }
         Ok(Self {
             conn: Mutex::new(conn),
         })
+    }
+
+    /// v1 → v2 in one transaction: create the asset table and give every stored
+    /// session its default category (`category_source = "auto"`). Rows that
+    /// cannot be parsed are left untouched (still served as before).
+    fn migrate_v2(conn: &mut Connection) -> Result<()> {
+        let tx = conn.transaction()?;
+        tx.execute_batch(MIGRATION_V2)?;
+        let rows: Vec<(String, String)> = {
+            let mut stmt = tx.prepare("SELECT id, data FROM sessions")?;
+            let r = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            r
+        };
+        for (id, data) in rows {
+            let Ok(mut snap) = serde_json::from_str::<SessionSnapshot>(&data) else {
+                continue;
+            };
+            crate::core::category::apply(&mut snap);
+            tx.execute(
+                "UPDATE sessions SET data = ?2 WHERE id = ?1",
+                params![id, serde_json::to_string(&snap)?],
+            )?;
+        }
+        tx.execute(
+            "UPDATE schema_meta SET value = ?1 WHERE key = 'db_version'",
+            params![DB_VERSION],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Agent library: insert or replace one asset (full JSON in `data`).
+    pub fn put_asset(&self, a: &crate::assets::AgentAsset) -> Result<()> {
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "INSERT INTO agent_assets(id, kind, name, data, source_key, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET kind=excluded.kind, name=excluded.name, data=excluded.data,
+               source_key=excluded.source_key, updated_at=excluded.updated_at",
+            params![
+                a.id,
+                a.kind,
+                a.name,
+                serde_json::to_string(a)?,
+                a.source_key(),
+                a.created_at,
+                a.updated_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_assets(&self) -> Result<Vec<crate::assets::AgentAsset>> {
+        let c = self.conn.lock().unwrap();
+        let mut stmt =
+            c.prepare("SELECT data FROM agent_assets ORDER BY name COLLATE NOCASE, created_at")?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|d| serde_json::from_str(&d).ok())
+            .collect())
+    }
+
+    pub fn get_asset(&self, id: &str) -> Result<Option<crate::assets::AgentAsset>> {
+        let c = self.conn.lock().unwrap();
+        let data: Option<String> = c
+            .query_row(
+                "SELECT data FROM agent_assets WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(data.and_then(|d| serde_json::from_str(&d).ok()))
+    }
+
+    pub fn find_asset_by_source(&self, key: &str) -> Result<Option<crate::assets::AgentAsset>> {
+        let c = self.conn.lock().unwrap();
+        let data: Option<String> = c
+            .query_row(
+                "SELECT data FROM agent_assets WHERE source_key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(data.and_then(|d| serde_json::from_str(&d).ok()))
+    }
+
+    /// Removes the library entry only; source files are never touched.
+    pub fn delete_asset(&self, id: &str) -> Result<bool> {
+        let c = self.conn.lock().unwrap();
+        Ok(c.execute("DELETE FROM agent_assets WHERE id = ?1", params![id])? > 0)
     }
 
     pub fn db_version(&self) -> Result<String> {
@@ -280,7 +400,11 @@ impl StorageManager {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows
             .into_iter()
-            .filter_map(|d| serde_json::from_str(&d).ok())
+            .filter_map(|d| serde_json::from_str::<SessionSnapshot>(&d).ok())
+            .map(|mut s| {
+                crate::core::category::apply(&mut s);
+                s
+            })
             .collect())
     }
 
@@ -293,7 +417,12 @@ impl StorageManager {
                 |r| r.get(0),
             )
             .optional()?;
-        Ok(data.and_then(|d| serde_json::from_str(&d).ok()))
+        Ok(data
+            .and_then(|d| serde_json::from_str::<SessionSnapshot>(&d).ok())
+            .map(|mut s| {
+                crate::core::category::apply(&mut s);
+                s
+            }))
     }
 
     pub fn delete_session(&self, id: &str) -> Result<()> {
@@ -576,7 +705,7 @@ mod tests {
     #[test]
     fn events_dedup_and_query() {
         let s = StorageManager::open_in_memory().unwrap();
-        assert_eq!(s.db_version().unwrap(), "1");
+        assert_eq!(s.db_version().unwrap(), DB_VERSION);
         let ev = AgentDockEvent::new(
             "h",
             None,

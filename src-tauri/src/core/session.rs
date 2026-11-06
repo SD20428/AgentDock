@@ -24,10 +24,12 @@ use thiserror::Error;
 use crate::adapters::shell::{build_spawn, ShellKind};
 use crate::adapters::tensorboard::TensorBoardFollower;
 use crate::adapters::{line_adapter, IngestAdapter, IngestContext};
+use crate::core::category;
 use crate::core::event::{
     now_rfc3339, parse_timestamp, sources, types, AgentDockEvent, Confidence,
 };
 use crate::core::event_bus::{BusMessage, EventBus};
+use crate::core::logbook::{LogBook, LogLine};
 use crate::core::meta::{
     self, MetaTarget, MetricPoint, OrphanStop, PlanInfo, SubagentInfo, TrainingInfo,
 };
@@ -45,7 +47,11 @@ pub const DEFAULT_OUTPUT_BUFFER: usize = 512 * 1024;
 pub const OUTPUT_TAIL_BYTES: usize = 16 * 1024;
 const MAX_PENDING_LINE: usize = 1024 * 1024;
 
-const DSR_QUERY: &[u8] = b"\x1b[6n";
+/// Cursor position query (DSR 6). Answered by the attached xterm.js viewer, or
+/// by the core while no viewer is attached (ConPTY blocks on it at start-up).
+/// Never stored in the scrollback: a replay would make the viewer answer an old
+/// query and type the answer into the shell.
+const DSR_QUERY: &str = "\x1b[6n";
 
 #[derive(Debug, Error)]
 pub enum SessionError {
@@ -86,6 +92,9 @@ pub struct SessionSpec {
     /// jsonl | csv | tensorboard. Default: from the adapter, else from the path.
     #[serde(default)]
     pub log_format: Option<String>,
+    /// terminal | ai | training | uncategorized. None: derived automatically.
+    #[serde(default)]
+    pub category: Option<String>,
 }
 
 /// Format of a followed log file.
@@ -272,9 +281,51 @@ pub struct SessionSnapshot {
     /// Sub-agent stops received before their start (bounded; internal).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub orphan_subagent_stops: Vec<OrphanStop>,
+    /// Display category (see `core::category`). Empty in snapshots stored
+    /// before categories existed; filled by `category::apply`.
+    #[serde(default)]
+    pub category: String,
+    /// "auto" (derived) or "user" (chosen by the user, kept as is).
+    #[serde(default)]
+    pub category_source: String,
 }
 
 pub type OutputSink = Box<dyn Fn(String) -> bool + Send + Sync>;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LogFileStatus {
+    pub path: String,
+    /// jsonl | csv | tensorboard
+    pub format: &'static str,
+    /// waiting | ok | missing | read_error
+    pub status: &'static str,
+    pub error: Option<String>,
+}
+
+/// Response of `session_log`.
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct SessionLogView {
+    /// The live log buffer exists (session started by this supervisor run).
+    pub available: bool,
+    pub live: bool,
+    /// "pty" | "pipe" — where process output comes from.
+    pub process_stream: Option<String>,
+    /// Followed log file, when one is configured.
+    pub file: Option<LogFileStatus>,
+    pub lines: Vec<LogLine>,
+    /// Unfinished line (e.g. progress bar redrawn with CR).
+    pub partial: Option<String>,
+    pub first_seq: u64,
+    pub next_seq: u64,
+    /// `after` was older than the oldest kept line: lines were evicted.
+    pub gap: bool,
+    pub dropped: u64,
+    pub deduped: u64,
+    /// memory | persisted_tail | none
+    pub retention: &'static str,
+    /// Persisted masked output tail (only when `available` is false).
+    pub tail: Option<String>,
+}
 
 #[derive(Default)]
 struct Utf8Decoder {
@@ -332,7 +383,13 @@ impl OutputBuffer {
     }
 
     fn push(&mut self, text: &str) {
-        self.data.push_str(text);
+        self.push_split(text, text);
+    }
+
+    /// Append `stored` to the scrollback and send `live` to attached viewers
+    /// (they differ only when terminal queries are kept out of the scrollback).
+    fn push_split(&mut self, stored: &str, live: &str) {
+        self.data.push_str(stored);
         if self.data.len() > self.max {
             let mut cut = self.data.len() - self.max;
             while !self.data.is_char_boundary(cut) {
@@ -340,7 +397,9 @@ impl OutputBuffer {
             }
             self.data.drain(..cut);
         }
-        self.sinks.retain(|_, sink| sink(text.to_string()));
+        if !live.is_empty() {
+            self.sinks.retain(|_, sink| sink(live.to_string()));
+        }
     }
 
     /// Update the "recent activity" line from a chunk of output.
@@ -390,10 +449,40 @@ struct FileTail {
     tensorboard: Option<TensorBoardFollower>,
     /// TensorBoard errors already counted in `adapter_errors`.
     tb_errors_seen: u64,
+    /// The followed file is a CSV (rows are mapped onto its header).
+    csv: bool,
+    /// waiting (not created yet) | ok | missing (disappeared) | read_error
+    status: &'static str,
+    error: Option<String>,
+    seen: bool,
+    /// File identity (inode / creation time) and the first bytes already read:
+    /// a replaced or rewritten file is detected even when it is not shorter.
+    ident: Option<u64>,
+    head: Vec<u8>,
+}
+
+const HEAD_BYTES: usize = 256;
+
+fn file_ident(md: &std::fs::Metadata) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(md.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        md.created()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos() as u64)
+    }
 }
 
 struct Entry {
     meta: Mutex<SessionSnapshot>,
+    /// Original request (raw command), kept in memory only so an ended session
+    /// can be restarted explicitly by the user.
+    spec: Mutex<Option<SessionSpec>>,
     output: Mutex<OutputBuffer>,
     writer: Mutex<Option<Box<dyn Write + Send>>>,
     master: Mutex<Option<Arc<PtyMaster>>>,
@@ -404,6 +493,8 @@ struct Entry {
     /// (CSV: stdout lines must not be mistaken for the CSV header).
     file_adapter: Option<Box<dyn IngestAdapter>>,
     tail: Mutex<FileTail>,
+    /// Line log for the Training view (process output + followed file).
+    log: Mutex<LogBook>,
     metrics: Mutex<Vec<MetricPoint>>,
     dirty: AtomicBool,
     idle: AtomicBool,
@@ -425,6 +516,7 @@ impl Entry {
     ) -> Self {
         Self {
             meta: Mutex::new(meta),
+            spec: Mutex::new(None),
             output: Mutex::new(OutputBuffer::new(max)),
             writer: Mutex::new(None),
             master: Mutex::new(None),
@@ -432,6 +524,7 @@ impl Entry {
             adapter,
             file_adapter,
             tail: Mutex::new(FileTail::default()),
+            log: Mutex::new(LogBook::default()),
             metrics: Mutex::new(Vec::new()),
             dirty: AtomicBool::new(false),
             idle: AtomicBool::new(false),
@@ -642,6 +735,7 @@ impl SessionManager {
         if meta.kind == "managed" {
             meta.output_bytes = s.total_bytes.load(Ordering::Relaxed);
         }
+        category::apply(&mut meta);
         meta.clone()
     }
 
@@ -750,6 +844,8 @@ impl SessionManager {
                 lifecycle_started_at: None,
                 last_applied_event_at: None,
                 orphan_subagent_stops: vec![],
+                category: String::new(),
+                category_source: String::new(),
             }
         });
         {
@@ -1048,7 +1144,16 @@ impl SessionManager {
             }
             _ => None,
         };
-        let snap = SessionSnapshot {
+        let user_category = match spec
+            .category
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+        {
+            Some(c) => Some(category::validate(c).map_err(SessionError::InvalidRequest)?),
+            None => None,
+        };
+        let mut snap = SessionSnapshot {
             id: id.clone(),
             name: name.unwrap_or_else(|| {
                 command
@@ -1090,7 +1195,14 @@ impl SessionManager {
             lifecycle_started_at: None,
             last_applied_event_at: None,
             orphan_subagent_stops: vec![],
+            category: String::new(),
+            category_source: String::new(),
         };
+        if let Some(c) = user_category {
+            snap.category = c.into();
+            snap.category_source = category::SOURCE_USER.into();
+        }
+        category::apply(&mut snap);
         let max = self.inner.settings.read().unwrap().output_buffer_bytes;
         // CSV and TensorBoard logs are read from the file only; stdout stays a
         // plain terminal stream. JSONL is parsed from both (non-JSON lines are ignored).
@@ -1105,14 +1217,26 @@ impl SessionManager {
             stdout_adapter,
             file_adapter,
         ));
+        *live.spec.lock().unwrap() = Some(spec.clone());
         if let Some((f, format)) = &log {
             let mut t = live.tail.lock().unwrap();
             t.path = Some(f.clone());
+            t.csv = *format == LogFormat::Csv;
+            t.status = if f.exists() { "ok" } else { "waiting" };
+            t.seen = f.exists();
             if *format == LogFormat::TensorBoard {
                 t.tensorboard = Some(TensorBoardFollower::new(f));
             } else {
                 // Follow only lines written after the session starts.
                 t.offset = std::fs::metadata(f).map(|m| m.len()).unwrap_or(0);
+                if let Ok(mut file) = std::fs::File::open(f) {
+                    t.ident = file.metadata().ok().as_ref().and_then(file_ident);
+                    let mut head = Vec::new();
+                    let _ = (&mut file)
+                        .take(t.offset.min(HEAD_BYTES as u64))
+                        .read_to_end(&mut head);
+                    t.head = head;
+                }
                 if *format == LogFormat::Csv && t.offset > 0 {
                     // An existing CSV keeps its header: read it so new rows can be mapped.
                     if let (Some(a), Some(h)) = (&live.file_adapter, read_first_line(f)) {
@@ -1297,6 +1421,24 @@ impl SessionManager {
             live.meta.lock().unwrap().adapter_errors += new_errors;
             live.dirty.store(true, Ordering::Release);
         }
+        {
+            let mut t = live.tail.lock().unwrap();
+            let exists = t.path.as_ref().is_some_and(|p| p.exists());
+            t.status = match (exists, t.seen) {
+                (true, _) => "ok",
+                (false, true) => "missing",
+                (false, false) => "waiting",
+            };
+            t.seen |= exists;
+            t.error = (t.tb_errors_seen > 0)
+                .then(|| format!("TensorBoard 레코드 오류 {}건", t.tb_errors_seen));
+        }
+        if !payloads.is_empty() {
+            let mut log = live.log.lock().unwrap();
+            for p in &payloads {
+                log.push_metrics(p);
+            }
+        }
         let ctx = self.ingest_ctx(id, live);
         for p in payloads {
             self.dispatch(AgentDockEvent::new(
@@ -1321,28 +1463,77 @@ impl SessionManager {
         let lines = {
             let mut t = live.tail.lock().unwrap();
             let Some(path) = t.path.clone() else { return };
-            let Ok(mut f) = std::fs::File::open(&path) else {
-                return;
+            let mut f = match std::fs::File::open(&path) {
+                Ok(f) => f,
+                Err(e) => {
+                    let (status, msg) = if e.kind() == std::io::ErrorKind::NotFound {
+                        (if t.seen { "missing" } else { "waiting" }, None)
+                    } else {
+                        ("read_error", Some(e.to_string()))
+                    };
+                    if status != t.status || msg != t.error {
+                        if status == "missing" {
+                            live.log.lock().unwrap().notice(
+                                "file",
+                                "로그 파일이 사라졌습니다 (다시 생기면 이어서 읽습니다)",
+                            );
+                        }
+                        t.status = status;
+                        t.error = msg;
+                        live.dirty.store(true, Ordering::Release);
+                    }
+                    return;
+                }
             };
-            let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-            if len < t.offset {
-                // Truncated / rotated: start over (a CSV header is read again).
+            if !t.seen && t.offset > 0 {
+                t.offset = 0;
+            }
+            t.seen = true;
+            let md = f.metadata().ok();
+            let len = md.as_ref().map(|m| m.len()).unwrap_or(0);
+            let ident = md.as_ref().and_then(file_ident);
+            let replaced = t.offset > 0
+                && ((t.ident.is_some() && ident != t.ident) || {
+                    // Same identity (rewritten in place): compare the start.
+                    let mut cur = vec![0u8; t.head.len()];
+                    !t.head.is_empty()
+                        && (f.seek(SeekFrom::Start(0)).is_err()
+                            || f.read_exact(&mut cur).is_err()
+                            || cur != t.head)
+                });
+            t.ident = ident;
+            if len < t.offset || replaced || t.status == "missing" {
+                // Truncated / replaced: start over (a CSV header is read again).
                 t.offset = 0;
                 t.partial.clear();
+                t.head.clear();
                 if let Some(a) = file_adapter {
                     a.reset();
                 }
+                live.log
+                    .lock()
+                    .unwrap()
+                    .file_reset(if t.status == "missing" {
+                        "로그 파일이 다시 생성되어 처음부터 읽습니다"
+                    } else {
+                        "로그 파일이 잘리거나 교체되어 처음부터 다시 읽습니다"
+                    });
             }
+            t.status = "ok";
+            t.error = None;
             if len == t.offset || f.seek(SeekFrom::Start(t.offset)).is_err() {
                 return;
             }
             let mut buf = Vec::new();
-            if (&mut f)
-                .take(4 * 1024 * 1024)
-                .read_to_end(&mut buf)
-                .is_err()
-            {
+            if let Err(e) = (&mut f).take(4 * 1024 * 1024).read_to_end(&mut buf) {
+                t.status = "read_error";
+                t.error = Some(e.to_string());
                 return;
+            }
+            if (t.head.len() as u64) == t.offset.min(HEAD_BYTES as u64) && t.head.len() < HEAD_BYTES
+            {
+                let need = HEAD_BYTES - t.head.len();
+                t.head.extend_from_slice(&buf[..need.min(buf.len())]);
             }
             t.offset += buf.len() as u64;
             t.partial.push_str(&String::from_utf8_lossy(&buf));
@@ -1354,6 +1545,10 @@ impl SessionManager {
             if t.partial.len() > MAX_PENDING_LINE {
                 t.partial.clear();
             }
+            let mut log = live.log.lock().unwrap();
+            for l in &lines {
+                log.push_file_line(l, t.csv);
+            }
             lines
         };
         if let Some(a) = file_adapter {
@@ -1363,32 +1558,10 @@ impl SessionManager {
 
     fn on_output(&self, id: &str, live: &Entry, msg: OutputMsg) {
         let OutputMsg { stream, data } = msg;
-        // ConPTY may ask for the cursor position on start-up and block until it
-        // gets an answer. Answer it here so hidden sessions never stall, and keep
-        // the query away from xterm.js so it is not answered twice.
-        let mut cleaned: Vec<u8>;
-        let bytes: &[u8] = if stream == Stream::Pty && contains(&data, DSR_QUERY) {
-            if let Some(w) = live.writer.lock().unwrap().as_mut() {
-                let _ = w.write_all(b"\x1b[1;1R");
-                let _ = w.flush();
-            }
-            cleaned = Vec::with_capacity(data.len());
-            let mut i = 0;
-            while i < data.len() {
-                if data[i..].starts_with(DSR_QUERY) {
-                    i += DSR_QUERY.len();
-                } else {
-                    cleaned.push(data[i]);
-                    i += 1;
-                }
-            }
-            &cleaned[..]
-        } else {
-            &data
-        };
         live.total_bytes
-            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+            .fetch_add(data.len() as u64, Ordering::Relaxed);
         *live.last_output.lock().unwrap() = Instant::now();
+        let bytes: &[u8] = &data;
         let (line, adapter_lines) = {
             let mut out = live.output.lock().unwrap();
             let text = match stream {
@@ -1410,13 +1583,41 @@ impl SessionManager {
             } else {
                 text.replace("\r\n", "\n").replace('\n', "\r\n")
             };
-            out.push(&display);
+            if stream == Stream::Pty && display.contains(DSR_QUERY) {
+                let stored = display.replace(DSR_QUERY, "");
+                if out.sinks.is_empty() {
+                    // No viewer: answer here so a hidden session never stalls
+                    // (ConPTY waits for it on start-up). The position is unknown
+                    // without a screen model; the top-left corner is the
+                    // conventional fallback.
+                    if let Some(w) = live.writer.lock().unwrap().as_mut() {
+                        for _ in 0..display.matches(DSR_QUERY).count() {
+                            let _ = w.write_all(b"\x1b[1;1R");
+                        }
+                        let _ = w.flush();
+                    }
+                    out.push_split(&stored, "");
+                } else {
+                    // The viewer has the real screen state and answers itself.
+                    out.push_split(&stored, &display);
+                }
+            } else {
+                out.push(&display);
+            }
             // With an adapter, activity comes from structured events instead of raw JSON lines.
             let line = if live.adapter.is_some() && stream != Stream::Stderr {
                 None
             } else {
                 out.last_line(&text)
             };
+            {
+                let mut log = live.log.lock().unwrap();
+                match stream {
+                    Stream::Pty => log.push_terminal(&text.replace(DSR_QUERY, "")),
+                    Stream::Stdout => log.push_stdout_line(&text),
+                    Stream::Stderr => log.push_stderr(&text),
+                }
+            }
             (line, adapter_lines)
         };
         {
@@ -1464,6 +1665,7 @@ impl SessionManager {
         }
         // Final read of the followed file before the exit is recorded.
         self.drain_tail(id, live, true);
+        live.log.lock().unwrap().flush();
         live.ended.store(true, Ordering::Release);
         live.writer.lock().unwrap().take();
         live.killer.lock().unwrap().take();
@@ -1586,6 +1788,142 @@ impl SessionManager {
         killer.kill().map_err(|e| SessionError::Io(e.to_string()))
     }
 
+    /// Start a new session from the request of an ended one (explicit user
+    /// action). The ended session stays in the list as history.
+    pub fn restart_session(&self, id: &str) -> Result<SessionSnapshot, SessionError> {
+        let s = self.get(id)?;
+        if !s.is_managed() {
+            return Err(SessionError::InvalidRequest(
+                "observed sessions cannot be restarted".into(),
+            ));
+        }
+        if !s.ended.load(Ordering::Acquire) || s.killer.lock().unwrap().is_some() {
+            return Err(SessionError::InvalidRequest(
+                "session is still running".into(),
+            ));
+        }
+        let mut spec = s.spec.lock().unwrap().clone().ok_or_else(|| {
+            SessionError::InvalidRequest("original request is not available".into())
+        })?;
+        {
+            let m = s.meta.lock().unwrap();
+            spec.name = Some(m.name.clone());
+            spec.category =
+                (m.category_source == category::SOURCE_USER).then(|| m.category.clone());
+        }
+        self.create_session(spec)
+    }
+
+    /// Change (or with `None` reset to automatic) the display category. Only
+    /// metadata changes: the process, command and adapter are untouched.
+    /// Works for sessions in memory and for stored ones from earlier runs.
+    pub fn set_category(
+        &self,
+        id: &str,
+        category: Option<&str>,
+    ) -> Result<SessionSnapshot, SessionError> {
+        let chosen = match category.map(str::trim).filter(|c| !c.is_empty()) {
+            Some(c) => Some(category::validate(c).map_err(SessionError::InvalidRequest)?),
+            None => None,
+        };
+        let set = |m: &mut SessionSnapshot| {
+            match chosen {
+                Some(c) => {
+                    m.category = c.into();
+                    m.category_source = category::SOURCE_USER.into();
+                }
+                None => {
+                    m.category_source = category::SOURCE_AUTO.into();
+                }
+            }
+            category::apply(m);
+        };
+        if let Ok(e) = self.get(id) {
+            set(&mut e.meta.lock().unwrap());
+            self.publish_snapshot(id, &e, true);
+            return self
+                .snapshot(id)
+                .ok_or_else(|| SessionError::NotFound(id.into()));
+        }
+        let mut stored = self
+            .inner
+            .storage
+            .get_session(id)
+            .map_err(|e| SessionError::Io(e.to_string()))?
+            .ok_or_else(|| SessionError::NotFound(id.into()))?;
+        set(&mut stored);
+        self.inner
+            .storage
+            .upsert_session(&stored)
+            .map_err(|e| SessionError::Io(e.to_string()))?;
+        self.inner
+            .bus
+            .publish(BusMessage::SessionUpdated(stored.clone()));
+        Ok(stored)
+    }
+
+    /// Lines of the session's log (Training view) with `seq >= after`.
+    pub fn session_log(&self, id: &str, after: u64, limit: usize) -> SessionLogView {
+        let e = match self.get(id) {
+            Ok(e) if e.is_managed() => e,
+            _ => {
+                // Not in memory (earlier supervisor run) or observed: only what was
+                // actually persisted can be shown.
+                let tail = self.inner.storage.get_output_tail(id).ok().flatten();
+                return SessionLogView {
+                    available: false,
+                    retention: if tail.is_some() {
+                        "persisted_tail"
+                    } else {
+                        "none"
+                    },
+                    tail,
+                    ..Default::default()
+                };
+            }
+        };
+        let (process, live) = {
+            let m = e.meta.lock().unwrap();
+            (m.io_mode.clone(), m.live)
+        };
+        let file = {
+            let t = e.tail.lock().unwrap();
+            t.path.as_ref().map(|p| LogFileStatus {
+                path: p.display().to_string(),
+                format: if t.tensorboard.is_some() {
+                    "tensorboard"
+                } else if t.csv {
+                    "csv"
+                } else {
+                    "jsonl"
+                },
+                status: if t.status.is_empty() {
+                    "waiting"
+                } else {
+                    t.status
+                },
+                error: t.error.clone(),
+            })
+        };
+        let log = e.log.lock().unwrap();
+        let first = log.first_seq();
+        SessionLogView {
+            available: true,
+            live,
+            process_stream: Some(process),
+            file,
+            lines: log.since(after, limit.clamp(1, 5000)),
+            partial: log.partial(),
+            first_seq: first,
+            next_seq: log.next_seq(),
+            gap: after < first,
+            dropped: log.dropped,
+            deduped: log.deduped,
+            retention: "memory",
+            tail: None,
+        }
+    }
+
     pub fn stop_all(&self) {
         for (id, _) in self.entries() {
             let _ = self.stop(&id);
@@ -1635,8 +1973,10 @@ impl SessionManager {
             .collect()
     }
 
-    /// Attach an output sink. The current scrollback is delivered first,
-    /// atomically, so no output is lost or duplicated between snapshot and stream.
+    /// Attach an output sink. The first call of the sink is always the current
+    /// scrollback (possibly empty) — the replay — delivered atomically with the
+    /// registration, so no output is lost or duplicated between snapshot and
+    /// stream. Every later call is live output.
     pub fn attach_output(&self, id: &str, sink: OutputSink) -> Result<u64, SessionError> {
         let s = self.get(id)?;
         if !s.is_managed() {
@@ -1646,7 +1986,7 @@ impl SessionManager {
         }
         let attach_id = self.inner.next_sink.fetch_add(1, Ordering::Relaxed);
         let mut out = s.output.lock().unwrap();
-        if !out.data.is_empty() && !sink(out.data.clone()) {
+        if !sink(out.data.clone()) {
             return Err(SessionError::Io("output sink closed".into()));
         }
         out.sinks.insert(attach_id, sink);
@@ -1705,10 +2045,6 @@ fn read_first_line(path: &std::path::Path) -> Option<String> {
     (!line.is_empty()).then_some(line)
 }
 
-fn contains(hay: &[u8], needle: &[u8]) -> bool {
-    hay.windows(needle.len()).any(|w| w == needle)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1742,6 +2078,24 @@ mod tests {
             b.last_line("token=abc123\r\n\r\n").as_deref(),
             Some("token=***MASKED***")
         );
+    }
+
+    #[test]
+    fn split_push_keeps_queries_out_of_scrollback() {
+        let mut b = OutputBuffer::new(1024);
+        let seen = Arc::new(Mutex::new(String::new()));
+        let s2 = seen.clone();
+        b.sinks.insert(
+            1,
+            Box::new(move |c| {
+                s2.lock().unwrap().push_str(&c);
+                true
+            }),
+        );
+        b.push_split("a", "a\x1b[6n");
+        b.push_split("b", "");
+        assert_eq!(b.data, "ab");
+        assert_eq!(*seen.lock().unwrap(), "a\x1b[6n");
     }
 
     #[test]
