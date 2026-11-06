@@ -157,7 +157,14 @@ impl StorageManager {
     }
 
     /// Returns `true` if inserted, `false` if the event_id already existed.
+    ///
+    /// The payload is always stored masked (`security::mask_json`), whoever calls
+    /// this; `SessionManager::dispatch` masks earlier as well so the bus and the
+    /// metadata never see the raw values either.
     pub fn insert_event(&self, ev: &AgentDockEvent) -> Result<bool> {
+        let mut payload = ev.payload.clone();
+        crate::security::mask_json(&mut payload);
+        let payload = serde_json::to_string(&payload)?;
         let c = self.conn.lock().unwrap();
         let n = c.execute(
             "INSERT OR IGNORE INTO events(event_id, schema_version, timestamp, host_id, project_id, session_id, parent_session_id, source, event_type, confidence, payload, received_at)
@@ -173,7 +180,7 @@ impl StorageManager {
                 ev.source,
                 ev.event_type,
                 ev.confidence.as_str(),
-                serde_json::to_string(&ev.payload)?,
+                payload,
                 crate::core::event::now_rfc3339(),
             ],
         )?;
@@ -198,7 +205,14 @@ impl StorageManager {
                 "inferred" => Confidence::Inferred,
                 _ => Confidence::Unknown,
             },
-            payload: serde_json::from_str(&payload).unwrap_or(serde_json::Value::Null),
+            // Masked again on read: rows written before payload masking existed
+            // (or by another tool) never leave storage unmasked through queries
+            // or exports. The raw row itself is not rewritten.
+            payload: {
+                let mut v = serde_json::from_str(&payload).unwrap_or(serde_json::Value::Null);
+                crate::security::mask_json(&mut v);
+                v
+            },
         })
     }
 
@@ -617,6 +631,78 @@ mod tests {
         assert_eq!(s.count_events(None).unwrap(), 1);
         assert_eq!(s.delete_events(None, None).unwrap(), 1);
         assert_eq!(s.count_events(None).unwrap(), 0);
+    }
+
+    #[test]
+    fn payload_secrets_never_stored_or_returned_raw() {
+        let s = StorageManager::open_in_memory().unwrap();
+        let ev = AgentDockEvent::new(
+            "h",
+            None,
+            "s",
+            sources::CLAUDE_HOOK,
+            types::AGENT_TOOL_STARTED,
+            Confidence::Observed,
+            json!({"summary": "Bash: curl -H 'Authorization: Bearer abcdefghijklmnop.qrstu'",
+                   "tool_input": {"password": "hunter2", "env": ["GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz1234"]},
+                   "exit_code": 0, "ok": true}),
+        );
+        s.insert_event(&ev).unwrap();
+        // A row written before masking existed (raw secret in the DB file).
+        let legacy = AgentDockEvent::new(
+            "h",
+            None,
+            "s",
+            sources::CORE,
+            types::SESSION_STARTED,
+            Confidence::Observed,
+            json!({"api_key": "legacy-raw-value"}),
+        );
+        {
+            let c = s.conn.lock().unwrap();
+            c.execute(
+                "INSERT INTO events(event_id, schema_version, timestamp, host_id, project_id, session_id, parent_session_id, source, event_type, confidence, payload, received_at)
+                 VALUES (?1, '1.0', ?2, 'h', NULL, 's', NULL, 'agentdock_core', 'session.started', 'observed', ?3, ?2)",
+                params![legacy.event_id, legacy.timestamp, legacy.payload.to_string()],
+            )
+            .unwrap();
+        }
+        let raw_rows: Vec<String> = {
+            let c = s.conn.lock().unwrap();
+            let mut st = c
+                .prepare("SELECT payload FROM events WHERE event_id = ?1")
+                .unwrap();
+            st.query_map(params![ev.event_id], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        let secrets = ["abcdefghijklmnop", "hunter2", "ghp_abc", "legacy-raw-value"];
+        for raw in &raw_rows {
+            for sec in secrets {
+                assert!(!raw.contains(sec), "SQLite row leaked {sec}: {raw}");
+            }
+            let v: serde_json::Value = serde_json::from_str(raw).unwrap();
+            assert_eq!(v["exit_code"], 0);
+            assert_eq!(v["ok"], true);
+        }
+        let listed = serde_json::to_string(&s.list_events(Some("s"), None, 10).unwrap()).unwrap();
+        let mut buf = Vec::new();
+        assert_eq!(s.export_events_jsonl(None, None, &mut buf).unwrap(), 2);
+        let exported = String::from_utf8(buf).unwrap();
+        for out in [&listed, &exported] {
+            for sec in secrets {
+                assert!(!out.contains(sec), "query/export leaked {sec}: {out}");
+            }
+        }
+        for line in exported.lines() {
+            AgentDockEvent::from_json(line)
+                .unwrap()
+                .validate()
+                .expect("masked export is still a valid v1 event");
+        }
+        // The legacy row is masked on read but not rewritten or deleted.
+        assert_eq!(s.count_events(None).unwrap(), 2);
     }
 
     #[test]

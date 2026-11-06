@@ -6,8 +6,8 @@
 //! * **Observed** sessions are created from external events (Claude Code hooks,
 //!   ingested JSONL). Only what those events report is shown.
 //!
-//! Every event goes through `dispatch`: SQLite (dedupe) → metadata → state
-//! engine → bus/notifications.
+//! Every event goes through `dispatch`: secret masking → SQLite (dedupe) →
+//! state engine → metadata → bus/notifications.
 
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -24,13 +24,15 @@ use thiserror::Error;
 use crate::adapters::shell::{build_spawn, ShellKind};
 use crate::adapters::tensorboard::TensorBoardFollower;
 use crate::adapters::{line_adapter, IngestAdapter, IngestContext};
-use crate::core::event::{now_rfc3339, sources, types, AgentDockEvent, Confidence};
+use crate::core::event::{
+    now_rfc3339, parse_timestamp, sources, types, AgentDockEvent, Confidence,
+};
 use crate::core::event_bus::{BusMessage, EventBus};
 use crate::core::meta::{self, MetaTarget, MetricPoint, PlanInfo, SubagentInfo, TrainingInfo};
 use crate::core::notify::NotificationManager;
 use crate::core::process::{Killer, OutputMsg, ProcessManager, PtyMaster, Stream};
-use crate::core::state::{ApplyOutcome, SessionState, StateEngine, Transition};
-use crate::security::{mask_secrets, strip_ansi};
+use crate::core::state::{ApplyOutcome, Freshness, SessionState, StateEngine, Transition};
+use crate::security::{mask_json, mask_secrets, strip_ansi};
 use crate::storage::StorageManager;
 
 /// Default in-memory scrollback kept per session (bytes).
@@ -252,6 +254,11 @@ pub struct SessionSnapshot {
     pub adapter: Option<String>,
     #[serde(default)]
     pub adapter_errors: u64,
+    /// Observed sessions: start of the current lifecycle when it was resumed after
+    /// ending. Events older than this belong to the previous lifecycle (kept across
+    /// supervisor restarts through the stored snapshot).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifecycle_started_at: Option<String>,
 }
 
 pub type OutputSink = Box<dyn Fn(String) -> bool + Send + Sync>;
@@ -722,6 +729,7 @@ impl SessionManager {
                 io_mode: "none".into(),
                 adapter: Some(ev.source.clone()),
                 adapter_errors: 0,
+                lifecycle_started_at: None,
             }
         });
         {
@@ -738,6 +746,13 @@ impl SessionManager {
                         snap.exit_code,
                     );
                 }
+                // A resumed lifecycle keeps ignoring the previous one after a restart.
+                eng.set_lifecycle_start(
+                    &ev.session_id,
+                    snap.lifecycle_started_at
+                        .as_deref()
+                        .and_then(parse_timestamp),
+                );
             }
         }
         let entry = Arc::new(Entry::new(snap, 0, None));
@@ -749,60 +764,100 @@ impl SessionManager {
         Some(entry)
     }
 
-    /// Single entry point for every event: persist -> metadata -> state engine -> bus.
-    pub fn dispatch(&self, ev: AgentDockEvent) -> ApplyOutcome {
+    /// A `session.started` for an ended observed session (e.g. Claude Code resume)
+    /// begins a new lifecycle — but only when it is not older than the end. A start
+    /// event created before the end and delivered late must not revive the session.
+    fn restart_if_resumed(&self, ev: &AgentDockEvent, e: &Entry) {
+        // Lock order elsewhere is meta -> engine (`merged`); never hold both here.
+        let ended = e
+            .meta
+            .lock()
+            .unwrap()
+            .ended_at
+            .as_deref()
+            .and_then(parse_timestamp);
+        let start = ev.parsed_time();
+        let mut eng = self.inner.engine.lock().unwrap();
+        if !eng
+            .get(&ev.session_id)
+            .is_some_and(|t| t.state.is_terminal())
+        {
+            return;
+        }
+        let newer = eng.freshness(ev) == Freshness::Current
+            && match (start, ended) {
+                (Some(s), Some(end)) => s >= end,
+                // No comparable end time: an explicit start wins (previous behaviour).
+                _ => true,
+            };
+        if !newer {
+            return;
+        }
+        eng.restart(&ev.session_id, start, "session restarted");
+        drop(eng);
+        let mut m = e.meta.lock().unwrap();
+        m.live = true;
+        m.ended_at = None;
+        m.started_at = Some(ev.timestamp.clone());
+        m.lifecycle_started_at = start.map(|_| ev.timestamp.clone());
+    }
+
+    /// Single entry point for every event: mask -> persist -> state engine -> metadata -> bus.
+    pub fn dispatch(&self, mut ev: AgentDockEvent) -> ApplyOutcome {
+        // Secrets are removed before the event reaches storage, the bus, metadata
+        // or notifications — for every source (core, adapters, ingest_event).
+        mask_json(&mut ev.payload);
         match self.inner.storage.insert_event(&ev) {
             Ok(false) => return ApplyOutcome::Duplicate,
             Ok(true) => {}
             Err(e) => eprintln!("[agentdock] failed to persist event {}: {e}", ev.event_id),
         }
         let entry = self.ensure_observed(&ev);
-        if let Some(e) = &entry {
-            let observed = !e.is_managed();
-            // A finished observed session that starts again (e.g. resumed) begins a new lifecycle.
-            if observed && ev.event_type == types::SESSION_STARTED {
-                let mut eng = self.inner.engine.lock().unwrap();
-                if eng
-                    .get(&ev.session_id)
-                    .is_some_and(|t| t.state.is_terminal())
-                {
-                    eng.restore(
-                        &ev.session_id,
-                        SessionState::Created,
-                        Confidence::Observed,
-                        "session restarted",
-                        None,
-                    );
-                    let mut m = e.meta.lock().unwrap();
-                    m.live = true;
-                    m.ended_at = None;
-                }
-            }
-            {
-                let mut m = e.meta.lock().unwrap();
-                let mut hist = e.metrics.lock().unwrap();
-                let m = &mut *m;
-                meta::apply(
-                    MetaTarget {
-                        agent: &mut m.agent,
-                        cwd: &mut m.cwd,
-                        last_activity: &mut m.last_activity,
-                        last_event_at: &mut m.last_event_at,
-                        subagents: &mut m.subagents,
-                        training: &mut m.training,
-                        plan: &mut m.plan,
-                        tool_calls: &mut m.tool_calls,
-                    },
-                    &ev,
-                    &mut hist,
-                );
-                if observed && meta::is_terminal_event(&ev.event_type) {
-                    m.live = false;
-                    m.ended_at = Some(ev.timestamp.clone());
-                }
+        let observed = entry.as_ref().is_some_and(|e| !e.is_managed());
+        if let (true, Some(e)) = (observed, &entry) {
+            if ev.event_type == types::SESSION_STARTED {
+                self.restart_if_resumed(&ev, e);
             }
         }
-        let outcome = self.inner.engine.lock().unwrap().apply(&ev);
+        let (freshness, outcome) = {
+            let mut eng = self.inner.engine.lock().unwrap();
+            let f = eng.freshness(&ev);
+            (f, eng.apply(&ev))
+        };
+        if let Some(e) = &entry {
+            let ignored = matches!(outcome, ApplyOutcome::Ignored(_));
+            let terminal = meta::is_terminal_event(&ev.event_type);
+            // Only events the engine accepted as current update "latest value" metadata.
+            // Terminal reports that arrive right after the state already ended
+            // (process.exited → session.stopped) still describe the current end.
+            let latest = match freshness {
+                Freshness::PreviousLifecycle => false,
+                Freshness::Stale => terminal && !ignored,
+                Freshness::Current => !ignored || terminal,
+            };
+            let mut m = e.meta.lock().unwrap();
+            let mut hist = e.metrics.lock().unwrap();
+            let m = &mut *m;
+            meta::apply(
+                MetaTarget {
+                    agent: &mut m.agent,
+                    cwd: &mut m.cwd,
+                    last_activity: &mut m.last_activity,
+                    last_event_at: &mut m.last_event_at,
+                    subagents: &mut m.subagents,
+                    training: &mut m.training,
+                    plan: &mut m.plan,
+                    tool_calls: &mut m.tool_calls,
+                },
+                &ev,
+                &mut hist,
+                latest,
+            );
+            if observed && terminal && latest {
+                m.live = false;
+                m.ended_at = Some(ev.timestamp.clone());
+            }
+        }
         self.inner.bus.publish(BusMessage::Event(ev.clone()));
         match &outcome {
             ApplyOutcome::Changed(tr) => self.on_transition(tr),
@@ -937,6 +992,7 @@ impl SessionManager {
             io_mode: io_mode.into(),
             adapter: adapter_id.clone(),
             adapter_errors: 0,
+            lifecycle_started_at: None,
         };
         let max = self.inner.settings.read().unwrap().output_buffer_bytes;
         // CSV and TensorBoard logs are read from the file only; stdout stays a

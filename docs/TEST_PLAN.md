@@ -157,3 +157,47 @@ Manual: `examples/train_log_demo.py --format tensorboard` output read back with 
   export/delete buttons, safe-stop warning) — type-checked and bundled, not clicked through.
 * Real PyTorch `torch.utils.tensorboard` and TF2 writers (tensorboardX file and synthetic TF2 tensor records only).
 * Git features for WSL-internal project paths (not supported).
+
+---
+
+# Round 4 — Review fixes: payload masking, runtime file permissions, ignored-event side effects, observed restart (2026-11-06)
+
+Environment of this run: **WSL 2 Ubuntu (Linux 6.18)**, rustc/cargo 1.99.1, Python 3. No Windows toolchain and
+no Node.js in this environment. The frontend was not changed, so `npm test` / `npm run build` were not needed
+and **not run**.
+
+## Fixes
+
+| # | Issue (verified as real) | Fix |
+|---|---|---|
+| 1 | Payloads were stored and published unmasked: `dispatch` / `insert_event` wrote `ev.payload` as received, so `ingest_event` and training JSONL records (all extra keys are kept) could put passwords/tokens into SQLite, queries, exports and the bus. | `security::mask_json` (recursive, sensitive keys, schema-preserving) at the top of `dispatch`, again in `insert_event`, and on read in `row_to_event` (queries + export). |
+| 2 | `write_runtime` created the data dir and `supervisor.json` (with the RPC token) using default modes (usually 0755 / 0644 on Unix). | Data dir 0700 (`ensure_private_dir`, also at supervisor start before the DB), temp file `create_new` + mode 0600, `fsync`, atomic rename; unique temp names; parents untouched; Windows path unchanged. |
+| 3 | `StateEngine::apply` wrote `progress` and `exit_code` before the stale/terminal checks; `dispatch` ran `meta::apply` before the engine, so ignored events overwrote training metrics, last activity and plan. | Progress/exit code only from applied events; first exit after a reported end recorded once; engine runs before metadata and stale/ignored events skip "latest value" fields. |
+| 4 | Any `session.started` revived an ended observed session, including a start delivered late; after a restart, late terminal events of the old lifecycle could end the new one. | Restart only when start ≥ stored `ended_at`; lifecycle floor (`StateEngine::restart`, `lifecycle_started_at` in the snapshot, restored after supervisor restart). |
+
+## Automated
+
+| Area | Test | Result |
+|---|---|---|
+| Payload masking | `security::tests::masks_json_payload_recursively` (nested objects/arrays, sensitive keys, numbers/bools/null/keys kept, idempotent) | PASS |
+| Storage masking | `storage::tests::payload_secrets_never_stored_or_returned_raw` (raw SQLite row, `list_events`, JSONL export valid v1; legacy unmasked row masked on read, not deleted) | PASS |
+| All event paths | `event_integrity_tests::secrets_masked_on_every_event_path` (`ingest_event`, real training JSONL adapter; SQLite query, export, snapshots, stored sessions, bus) | PASS |
+| Runtime file | `paths::tests::write_and_replace_runtime_file`, `paths::tests::unix_runtime_permissions` (new dir 0700, existing 0755 dir → 0700, old 0644 `supervisor.json` → 0600, temp file has no group/other bits at creation, stale temp name skipped, parent mode unchanged, non-directory rejected) | PASS (Linux) |
+| Ignored events (engine) | `state::tests::ignored_events_do_not_touch_progress` (80 % then 20 %, duplicate, after end), `exit_code_not_overwritten_by_ignored_exit`, `exit_code_collected_after_training_failed`, `restart_ignores_previous_lifecycle_events` | PASS |
+| Ignored events (metadata) | `meta::tests::not_latest_events_keep_latest_values`, `event_integrity_tests::ignored_events_keep_latest_progress_and_metadata` | PASS |
+| Observed restart | `event_integrity_tests::observed_restart_needs_a_newer_start` (delayed start, duplicate start, resume, old-lifecycle terminal/start events, two simulated supervisor restarts on the same DB) | PASS |
+| Managed exit after `training.failed` | `event_integrity_tests::managed_training_failed_then_exit_code` (real POSIX process: FAILED from the log, exit code 4 collected, no secret stored) | PASS (Unix only) |
+
+The four `event_integrity_tests` were also run against the previous source (fixes stashed): all 4 failed
+(secrets leaked, progress went back to 0.2, delayed start revived the session), confirming they cover the bugs.
+
+Totals on Linux: Rust 72 (59 unit + 13 integration: event_integrity 4, schema 3, training_log 4, workspace 2;
+Windows-only test binaries compile to 0 tests), all PASS. `cargo fmt --check`: clean. `cargo clippy --no-default-features --all-targets`: 0 warnings.
+
+## Not verified in this round
+
+* Windows build with the `gui` feature and Windows-only integration tests (`session_tests`, `agent_tests`,
+  `resource_tests`, `supervisor_tests`) — not compiled or run here. They use no changed signature
+  (`meta::apply` and the `SessionSnapshot` literals are internal to `session.rs`), but this is not proven by a run.
+* Windows behaviour of `write_runtime` (same write + rename as before, plus `create_new` / `sync_all`) — not run.
+* Frontend (`npm test`, `npm run build`) — unchanged and not run (Node.js not installed in this environment).

@@ -43,6 +43,11 @@ pub fn run(data_dir: PathBuf) -> i32 {
             return 1;
         }
     };
+    // Owner-only data folder (Unix 0700) before the DB and the token file are created in it.
+    if let Err(e) = paths::ensure_private_dir(&data_dir) {
+        eprintln!("[agentdock] data dir: {e}");
+        return 1;
+    }
     rt.block_on(async move {
         let core = match AppCore::new(Some(&data_dir.join(paths::DB_FILE))) {
             Ok(c) => Arc::new(c),

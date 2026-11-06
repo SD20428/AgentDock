@@ -92,9 +92,18 @@ pub fn is_terminal_event(ty: &str) -> bool {
     )
 }
 
-pub fn apply(m: MetaTarget<'_>, ev: &AgentDockEvent, history: &mut Vec<MetricPoint>) {
+/// Apply `ev` to the session metadata.
+///
+/// `latest` is false for events the state engine did not accept as current
+/// (stale, ignored after the session ended, or from a previous lifecycle). Those
+/// never overwrite "latest value" fields — last activity / event time, plan,
+/// training status and metrics, the metric history — but still record
+/// order-independent facts: sub-agent start/stop and tool call counts.
+pub fn apply(m: MetaTarget<'_>, ev: &AgentDockEvent, history: &mut Vec<MetricPoint>, latest: bool) {
     let p = &ev.payload;
-    *m.last_event_at = Some(ev.timestamp.clone());
+    if latest {
+        *m.last_event_at = Some(ev.timestamp.clone());
+    }
     if let Some(a) = p.get("agent").and_then(Value::as_str) {
         if m.agent.is_none() {
             *m.agent = Some(a.to_string());
@@ -131,7 +140,9 @@ pub fn apply(m: MetaTarget<'_>, ev: &AgentDockEvent, history: &mut Vec<MetricPoi
                         tool_calls: 0,
                     });
                 }
-                *m.last_activity = Some(format!("서브에이전트 시작: {}", ty.unwrap_or(id)));
+                if latest {
+                    *m.last_activity = Some(format!("서브에이전트 시작: {}", ty.unwrap_or(id)));
+                }
             }
         }
         types::AGENT_SUBAGENT_STOPPED => {
@@ -152,7 +163,9 @@ pub fn apply(m: MetaTarget<'_>, ev: &AgentDockEvent, history: &mut Vec<MetricPoi
             });
             match target {
                 Some(s) => {
-                    s.last_activity = summary.clone();
+                    if latest {
+                        s.last_activity = summary.clone();
+                    }
                     if done {
                         s.tool_calls += 1;
                     }
@@ -163,11 +176,12 @@ pub fn apply(m: MetaTarget<'_>, ev: &AgentDockEvent, history: &mut Vec<MetricPoi
                     }
                 }
             }
-            if let Some(sm) = summary {
+            if let Some(sm) = summary.filter(|_| latest) {
                 let failed = p.get("success").and_then(Value::as_bool) == Some(false);
                 *m.last_activity = Some(if failed { format!("✗ {sm}") } else { sm });
             }
         }
+        "agent.plan" if !latest => {}
         "agent.plan" => {
             if let (Some(d), Some(t)) = (
                 p.get("todo_done").and_then(Value::as_u64),
@@ -176,6 +190,11 @@ pub fn apply(m: MetaTarget<'_>, ev: &AgentDockEvent, history: &mut Vec<MetricPoi
                 *m.plan = Some(PlanInfo { done: d, total: t });
             }
         }
+        types::TRAINING_STARTED
+        | types::TRAINING_PROGRESS
+        | types::TRAINING_COMPLETED
+        | types::TRAINING_FAILED
+            if !latest => {}
         types::TRAINING_STARTED
         | types::TRAINING_PROGRESS
         | types::TRAINING_COMPLETED
@@ -253,6 +272,7 @@ pub fn apply(m: MetaTarget<'_>, ev: &AgentDockEvent, history: &mut Vec<MetricPoi
                 *m.last_activity = Some(parts.join(" · "));
             }
         }
+        _ if !latest => {}
         _ => {
             if let Some(sm) = summary {
                 *m.last_activity = Some(sm);
@@ -266,7 +286,7 @@ pub fn apply(m: MetaTarget<'_>, ev: &AgentDockEvent, history: &mut Vec<MetricPoi
         }
     }
 
-    if is_terminal_event(&ev.event_type) {
+    if latest && is_terminal_event(&ev.event_type) {
         for s in m.subagents.iter_mut().filter(|s| s.state == "RUNNING") {
             s.state = "UNKNOWN".into();
         }
@@ -313,6 +333,9 @@ mod tests {
             }
         }
         fn feed(&mut self, ty: &str, payload: Value, ts: &str) {
+            self.feed_as(ty, payload, ts, true)
+        }
+        fn feed_as(&mut self, ty: &str, payload: Value, ts: &str, latest: bool) {
             let mut ev = AgentDockEvent::new(
                 "h",
                 None,
@@ -336,8 +359,69 @@ mod tests {
                 },
                 &ev,
                 &mut self.hist,
+                latest,
             );
         }
+    }
+
+    #[test]
+    fn not_latest_events_keep_latest_values() {
+        let mut m = M::new();
+        m.feed(
+            types::TRAINING_STARTED,
+            json!({"total_epochs": 10}),
+            "2026-01-01T00:00:00Z",
+        );
+        m.feed(
+            types::TRAINING_PROGRESS,
+            json!({"epoch": 8, "total_epochs": 10, "progress": 0.8, "loss": 0.1}),
+            "2026-01-01T00:00:08Z",
+        );
+        m.feed(
+            types::AGENT_SUBAGENT_STARTED,
+            json!({"agent_id": "a1"}),
+            "2026-01-01T00:00:08Z",
+        );
+        let before = (m.tr.clone(), m.last.clone(), m.at.clone(), m.hist.len());
+        // Late 20 % event (stale) and post-terminal noise.
+        m.feed_as(
+            types::TRAINING_PROGRESS,
+            json!({"epoch": 2, "progress": 0.2, "loss": 0.9}),
+            "2026-01-01T00:00:02Z",
+            false,
+        );
+        m.feed_as(
+            types::AGENT_TOOL_STARTED,
+            json!({"summary": "old tool"}),
+            "2026-01-01T00:00:03Z",
+            false,
+        );
+        m.feed_as(
+            "agent.plan",
+            json!({"todo_done": 0, "todo_total": 5}),
+            "2026-01-01T00:00:03Z",
+            false,
+        );
+        assert_eq!(
+            (m.tr.clone(), m.last.clone(), m.at.clone(), m.hist.len()),
+            before
+        );
+        assert_eq!(m.plan, None);
+        // Order-independent facts still count.
+        m.feed_as(
+            types::AGENT_TOOL_COMPLETED,
+            json!({"summary": "x"}),
+            "2026-01-01T00:00:04Z",
+            false,
+        );
+        assert_eq!(m.tools, 1);
+        m.feed_as(
+            types::AGENT_SUBAGENT_STOPPED,
+            json!({"agent_id": "a1"}),
+            "2026-01-01T00:00:05Z",
+            false,
+        );
+        assert_eq!(m.subs[0].state, "COMPLETED");
     }
 
     #[test]

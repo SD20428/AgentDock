@@ -8,6 +8,14 @@
 //! * Terminal states (COMPLETED / FAILED / STOPPED) are sticky.
 //! * Duplicate events (same event_id) are ignored; stale non-terminal events
 //!   (older than the last applied event) do not override newer state.
+//! * An ignored event has no side effects: progress and exit code are only taken
+//!   from events that are actually applied. Exception: the first `process.exited`
+//!   after a reported terminal state (e.g. `training.failed`, then the process
+//!   really exits) records the exit code without changing the state; a later exit
+//!   event never overwrites a recorded code.
+//! * After a restart (`restart`, observed sessions resumed), events older than the
+//!   new lifecycle's start belong to the previous lifecycle and are ignored entirely,
+//!   terminal ones included.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -90,6 +98,17 @@ pub enum ApplyOutcome {
     Changed(Transition),
 }
 
+/// How an event relates to what the engine has already applied (see `freshness`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Freshness {
+    /// Not older than the last applied event.
+    Current,
+    /// Older than the last applied event of the current lifecycle.
+    Stale,
+    /// Older than the start of the current lifecycle (before a restart).
+    PreviousLifecycle,
+}
+
 #[derive(Debug, Clone)]
 pub struct TrackedState {
     pub state: SessionState,
@@ -100,6 +119,8 @@ pub struct TrackedState {
     pub progress: Option<f64>,
     pub stop_requested: bool,
     last_event_time: Option<DateTime<FixedOffset>>,
+    /// Start of the current lifecycle when it was (re)started by `restart`.
+    lifecycle_start: Option<DateTime<FixedOffset>>,
     seen: HashSet<String>,
     seen_order: VecDeque<String>,
 }
@@ -114,6 +135,7 @@ impl TrackedState {
             progress: None,
             stop_requested: false,
             last_event_time: None,
+            lifecycle_start: None,
             seen: HashSet::new(),
             seen_order: VecDeque::new(),
         }
@@ -168,6 +190,49 @@ impl StateEngine {
         self.sessions.insert(session_id.to_string(), t);
     }
 
+    /// Begin a new lifecycle (observed session resumed after it ended): state back to
+    /// CREATED, progress/exit code cleared, and events older than `at` ignored from now
+    /// on. Already seen event ids stay remembered.
+    pub fn restart(&mut self, session_id: &str, at: Option<DateTime<FixedOffset>>, reason: &str) {
+        let t = self
+            .sessions
+            .entry(session_id.to_string())
+            .or_insert_with(TrackedState::new);
+        t.state = SessionState::Created;
+        t.confidence = Confidence::Observed;
+        t.reason = reason.to_string();
+        t.exit_code = None;
+        t.progress = None;
+        t.stop_requested = false;
+        t.lifecycle_start = at;
+        t.last_event_time = at;
+    }
+
+    /// Set the lifecycle floor of a session restored from storage (supervisor restart)
+    /// without touching its state.
+    pub fn set_lifecycle_start(&mut self, session_id: &str, at: Option<DateTime<FixedOffset>>) {
+        if let Some(t) = self.sessions.get_mut(session_id) {
+            t.lifecycle_start = at;
+            if t.last_event_time.is_none() {
+                t.last_event_time = at;
+            }
+        }
+    }
+
+    /// Classify `ev` against the current state without applying it.
+    pub fn freshness(&self, ev: &AgentDockEvent) -> Freshness {
+        let (Some(t), Some(time)) = (self.sessions.get(&ev.session_id), ev.parsed_time()) else {
+            return Freshness::Current;
+        };
+        if t.lifecycle_start.is_some_and(|start| time < start) {
+            Freshness::PreviousLifecycle
+        } else if t.last_event_time.is_some_and(|last| time < last) {
+            Freshness::Stale
+        } else {
+            Freshness::Current
+        }
+    }
+
     pub fn get(&self, session_id: &str) -> Option<&TrackedState> {
         self.sessions.get(session_id)
     }
@@ -214,17 +279,15 @@ impl StateEngine {
             return ApplyOutcome::Duplicate;
         }
 
-        // Progress is only ever taken from explicit payloads.
-        if matches!(
-            ev.event_type.as_str(),
-            types::TASK_PROGRESS | types::TRAINING_PROGRESS
-        ) {
-            if let Some(p) = ev.payload.get("progress") {
-                t.progress = p.as_f64().filter(|f| (0.0..=1.0).contains(f));
+        let time = ev.parsed_time();
+        if let (Some(now), Some(start)) = (time, t.lifecycle_start) {
+            if now < start {
+                return ApplyOutcome::Ignored(format!(
+                    "{} predates the current lifecycle; ignored",
+                    ev.event_type
+                ));
             }
         }
-
-        let time = ev.parsed_time();
         let stale = match (time, t.last_event_time) {
             (Some(now), Some(last)) => now < last,
             _ => false,
@@ -247,7 +310,6 @@ impl StateEngine {
             }
             types::PROCESS_EXITED => {
                 let code = ev.payload_i64("exit_code");
-                t.exit_code = code;
                 if t.stop_requested {
                     Some((SessionState::Stopped, conf, "stopped by user".into()))
                 } else {
@@ -336,7 +398,15 @@ impl StateEngine {
             return ApplyOutcome::NoChange;
         };
 
+        let exit_code = (ev.event_type == types::PROCESS_EXITED)
+            .then(|| ev.payload_i64("exit_code"))
+            .flatten();
         if t.state.is_terminal() {
+            // The process may exit after the session was already reported as ended
+            // (training.failed / session.failed first): keep that real exit code once.
+            if ev.event_type == types::PROCESS_EXITED && t.exit_code.is_none() {
+                t.exit_code = exit_code;
+            }
             return ApplyOutcome::Ignored(format!(
                 "session already {}; {} ignored",
                 t.state.as_str(),
@@ -348,6 +418,18 @@ impl StateEngine {
         }
         if !stale {
             t.last_event_time = time.or(t.last_event_time);
+        }
+        if ev.event_type == types::PROCESS_EXITED {
+            t.exit_code = exit_code;
+        }
+        // Progress is only ever taken from explicit payloads of applied events.
+        if matches!(
+            ev.event_type.as_str(),
+            types::TASK_PROGRESS | types::TRAINING_PROGRESS
+        ) {
+            if let Some(p) = ev.payload.get("progress") {
+                t.progress = p.as_f64().filter(|f| (0.0..=1.0).contains(f));
+            }
         }
         Self::set(t, &ev.session_id, to, confidence, reason, eid)
     }
@@ -478,6 +560,119 @@ mod tests {
             json!({"progress": null}),
         ));
         assert_eq!(e.get("t").unwrap().progress, None);
+    }
+
+    fn at(mut e: AgentDockEvent, ts: &str) -> AgentDockEvent {
+        e.timestamp = ts.into();
+        e
+    }
+
+    #[test]
+    fn ignored_events_do_not_touch_progress() {
+        let mut e = StateEngine::new();
+        e.apply(&at(
+            ev("t", types::TRAINING_PROGRESS, json!({"progress": 0.8})),
+            "2026-01-01T00:00:10+00:00",
+        ));
+        assert_eq!(e.get("t").unwrap().progress, Some(0.8));
+        // An older 20 % event arriving late is stale: neither state nor progress change.
+        let old = at(
+            ev("t", types::TRAINING_PROGRESS, json!({"progress": 0.2})),
+            "2026-01-01T00:00:02+00:00",
+        );
+        assert_eq!(e.freshness(&old), Freshness::Stale);
+        assert!(matches!(e.apply(&old), ApplyOutcome::Ignored(_)));
+        assert_eq!(e.get("t").unwrap().progress, Some(0.8));
+        // Duplicate of the applied event: no change either.
+        let dup = at(
+            ev("t", types::TRAINING_PROGRESS, json!({"progress": 0.9})),
+            "2026-01-01T00:00:11+00:00",
+        );
+        e.apply(&dup);
+        assert_eq!(e.apply(&dup), ApplyOutcome::Duplicate);
+        assert_eq!(e.get("t").unwrap().progress, Some(0.9));
+        // After the session ended, late progress is ignored and keeps the last value.
+        e.apply(&at(
+            ev("t", types::PROCESS_EXITED, json!({"exit_code": 0})),
+            "2026-01-01T00:00:12+00:00",
+        ));
+        let late = at(
+            ev("t", types::TRAINING_PROGRESS, json!({"progress": 0.3})),
+            "2026-01-01T00:00:13+00:00",
+        );
+        assert!(matches!(e.apply(&late), ApplyOutcome::Ignored(_)));
+        let t = e.get("t").unwrap();
+        assert_eq!((t.state, t.progress), (SessionState::Completed, Some(0.9)));
+    }
+
+    #[test]
+    fn exit_code_not_overwritten_by_ignored_exit() {
+        let mut e = StateEngine::new();
+        e.apply(&ev("s", types::PROCESS_STARTED, json!({})));
+        e.apply(&ev("s", types::PROCESS_EXITED, json!({"exit_code": 0})));
+        // A late/second exit report must not change the recorded code or the state.
+        let late = ev("s", types::PROCESS_EXITED, json!({"exit_code": 9}));
+        assert!(matches!(e.apply(&late), ApplyOutcome::Ignored(_)));
+        let t = e.get("s").unwrap();
+        assert_eq!((t.state, t.exit_code), (SessionState::Completed, Some(0)));
+    }
+
+    #[test]
+    fn exit_code_collected_after_training_failed() {
+        // Normal flow: the training log reports failure first, then the process exits.
+        let mut e = StateEngine::new();
+        e.apply(&ev("t", types::TRAINING_STARTED, json!({})));
+        e.apply(&ev(
+            "t",
+            types::TRAINING_FAILED,
+            json!({"error": "nan loss"}),
+        ));
+        assert_eq!(e.get("t").unwrap().exit_code, None);
+        let exit = ev("t", types::PROCESS_EXITED, json!({"exit_code": 1}));
+        assert!(matches!(e.apply(&exit), ApplyOutcome::Ignored(_)));
+        let t = e.get("t").unwrap();
+        assert_eq!(t.state, SessionState::Failed, "state stays FAILED");
+        assert!(t.reason.contains("nan loss"));
+        assert_eq!(t.exit_code, Some(1), "real exit code is kept");
+        // ...but only once.
+        e.apply(&ev("t", types::PROCESS_EXITED, json!({"exit_code": 0})));
+        assert_eq!(e.get("t").unwrap().exit_code, Some(1));
+    }
+
+    #[test]
+    fn restart_ignores_previous_lifecycle_events() {
+        let mut e = StateEngine::new();
+        e.apply(&at(
+            ev("s", types::SESSION_COMPLETED, json!({})),
+            "2026-01-01T00:00:10+00:00",
+        ));
+        e.restart(
+            "s",
+            parse_ts("2026-01-01T00:00:20+00:00"),
+            "session restarted",
+        );
+        assert_eq!(e.get("s").unwrap().state, SessionState::Created);
+        e.apply(&at(
+            ev("s", types::SESSION_STARTED, json!({})),
+            "2026-01-01T00:00:20+00:00",
+        ));
+        e.apply(&at(
+            ev("s", types::TASK_STARTED, json!({})),
+            "2026-01-01T00:00:21+00:00",
+        ));
+        // A terminal event of the old lifecycle arriving late does not end the new one.
+        let old_exit = at(
+            ev("s", types::PROCESS_EXITED, json!({"exit_code": 4})),
+            "2026-01-01T00:00:09+00:00",
+        );
+        assert_eq!(e.freshness(&old_exit), Freshness::PreviousLifecycle);
+        assert!(matches!(e.apply(&old_exit), ApplyOutcome::Ignored(_)));
+        let t = e.get("s").unwrap();
+        assert_eq!((t.state, t.exit_code), (SessionState::Running, None));
+    }
+
+    fn parse_ts(s: &str) -> Option<DateTime<FixedOffset>> {
+        DateTime::parse_from_rfc3339(s).ok()
     }
 
     #[test]

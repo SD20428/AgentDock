@@ -53,6 +53,75 @@ pub fn mask_secrets(input: &str) -> String {
     out
 }
 
+/// Object keys whose string values are credentials as a whole
+/// (`{"password": "hunter2"}`), even when the value itself looks harmless.
+pub fn is_sensitive_key(key: &str) -> bool {
+    let k = key.to_ascii_lowercase().replace('-', "_");
+    const PARTS: [&str; 13] = [
+        "password",
+        "passwd",
+        "passphrase",
+        "secret",
+        "api_key",
+        "apikey",
+        "access_key",
+        "accesskey",
+        "private_key",
+        "privatekey",
+        "authorization",
+        "credential",
+        "cookie",
+    ];
+    PARTS.iter().any(|p| k.contains(p))
+        || k == "pwd"
+        || k.ends_with("_pwd")
+        // `token`, `access_token`, `githubToken`; not `tokens` / `max_tokens` (counts).
+        || k.ends_with("token")
+}
+
+/// Mask credentials inside an event payload in place, recursively.
+///
+/// * every string (in objects and arrays, at any depth) goes through [`mask_secrets`];
+/// * a string under a sensitive key ([`is_sensitive_key`]) is replaced by [`MASK`] entirely,
+///   including strings nested in objects/arrays below that key;
+/// * numbers, booleans and null are kept, and no key is added or removed, so the event
+///   still validates against the schema and numeric fields (`exit_code`, `progress`,
+///   `input_tokens`, ...) keep working.
+///
+/// Idempotent: masking an already masked payload changes nothing.
+pub fn mask_json(value: &mut serde_json::Value) {
+    mask_json_inner(value, false);
+}
+
+fn mask_json_inner(value: &mut serde_json::Value, sensitive: bool) {
+    use serde_json::Value;
+    match value {
+        Value::String(s) => {
+            if sensitive {
+                if s.as_str() != MASK {
+                    *s = MASK.to_string();
+                }
+            } else {
+                let m = mask_secrets(s);
+                if m != *s {
+                    *s = m;
+                }
+            }
+        }
+        Value::Array(items) => {
+            for v in items {
+                mask_json_inner(v, sensitive);
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                mask_json_inner(v, sensitive || is_sensitive_key(k));
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
 /// Remove ANSI/VT escape sequences (CSI, OSC, single-char escapes) and C0
 /// controls except newline and tab.
 pub fn strip_ansi(input: &str) -> String {
@@ -121,6 +190,50 @@ mod tests {
     #[test]
     fn leaves_plain_text() {
         assert_eq!(mask_secrets("hello world 123"), "hello world 123");
+    }
+
+    #[test]
+    fn masks_json_payload_recursively() {
+        use serde_json::json;
+        let mut p = json!({
+            "summary": "Bash: export OPENAI_API_KEY=sk-abcdefghijklmnopqrstuv",
+            "password": "hunter2",
+            "githubToken": "plain-looking",
+            "auth": {"api-key": ["k1", {"x": "k2"}], "retries": 3},
+            "args": ["--token", "Bearer abcdefghijklmnop.qrstu", "ok"],
+            "exit_code": 7, "progress": 0.5, "success": false, "error": null,
+            "input_tokens": 1234, "max_tokens": "4096",
+            "secret_count": 2,
+        });
+        mask_json(&mut p);
+        let text = p.to_string();
+        for raw in [
+            "hunter2",
+            "plain-looking",
+            "k1",
+            "k2",
+            "abcdefghijklmnop",
+            "sk-abc",
+        ] {
+            assert!(!text.contains(raw), "{raw} leaked: {text}");
+        }
+        assert_eq!(p["password"], MASK);
+        assert_eq!(p["githubToken"], MASK);
+        assert_eq!(p["auth"]["api-key"][1]["x"], MASK);
+        assert_eq!(p["auth"]["retries"], 3);
+        assert_eq!(p["args"][0], "--token");
+        assert_eq!(p["args"][2], "ok");
+        // Non-string scalars and the key set are unchanged.
+        assert_eq!(p["exit_code"], 7);
+        assert_eq!(p["progress"], 0.5);
+        assert_eq!(p["success"], false);
+        assert!(p["error"].is_null());
+        assert_eq!(p["input_tokens"], 1234);
+        assert_eq!(p["max_tokens"], "4096");
+        assert_eq!(p["secret_count"], 2);
+        let before = p.clone();
+        mask_json(&mut p);
+        assert_eq!(p, before, "idempotent");
     }
 
     #[test]

@@ -28,6 +28,8 @@ One executable, three roles (`src-tauri/src/main.rs`):
   (`CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB`).
   A supervisor of another version with no running session is replaced.
 * Single instance per data dir; a second `--supervisor` exits immediately.
+* On Unix the data dir is made owner-only (0700) at supervisor start; `supervisor.json` (and its temp file) is
+  created 0600 and replaced atomically by rename. Parent folders are not changed.
 * The GUI keeps one subscribed connection and reconnects (respawning if needed) when it drops. After a
   reconnect the store reloads and terminal views re-attach (scrollback replayed atomically).
 * Idle exit: no client, no running managed session and no observed session active in the last 10 min for
@@ -55,9 +57,11 @@ overflow the sink is dropped and the view re-attaches.
 
 ## Event flow
 
-`dispatch(event)`: SQLite `INSERT OR IGNORE` (dedupe) → create/revive observed session if unknown →
-`meta::apply` (agent, sub-agents, tools, plan, training metrics, ETA) → `StateEngine::apply` →
-transition persisted → bus → NotificationManager. Observed sessions (`kind: "observed"`) have no terminal and
+`dispatch(event)`: payload secret masking (`security::mask_json`) → SQLite `INSERT OR IGNORE` (dedupe) →
+create/revive observed session if unknown → lifecycle restart check for observed `session.started` →
+`StateEngine::freshness` + `StateEngine::apply` → `meta::apply` (agent, sub-agents, tools, plan, training
+metrics, ETA; "latest value" fields only for events the engine accepted as current) → transition persisted
+→ bus → NotificationManager. Observed sessions (`kind: "observed"`) have no terminal and
 are read-only in the UI. Their working directory is mapped to a registered project when it lies inside one.
 
 ## Extension points
