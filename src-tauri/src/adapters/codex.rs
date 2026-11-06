@@ -262,4 +262,78 @@ mod tests {
             e.validate().unwrap();
         }
     }
+
+    fn parse_all(text: &str) -> Vec<AgentDockEvent> {
+        let ctx = IngestContext {
+            host_id: "h".into(),
+            project_id: None,
+            session_id: "s".into(),
+        };
+        let evs: Vec<AgentDockEvent> = text
+            .lines()
+            .flat_map(|l| {
+                CodexJsonlAdapter
+                    .parse_record(l, &ctx)
+                    .expect("every real line parses")
+            })
+            .collect();
+        for e in &evs {
+            e.validate().unwrap();
+        }
+        evs
+    }
+
+    /// Real codex-cli 0.167.0, `-s workspace-write`, file edited with apply_patch.
+    #[test]
+    fn parses_real_codex_0_167_file_change() {
+        let evs = parse_all(include_str!(
+            "../../tests/fixtures/codex-0.167-real-file-change.jsonl"
+        ));
+        let tys: Vec<&str> = evs.iter().map(|e| e.event_type.as_str()).collect();
+        assert_eq!(
+            tys,
+            vec![
+                "agent.started",
+                "task.started",
+                "agent.message",
+                "agent.tool.started",
+                "agent.tool.completed",
+                "agent.tool.started",
+                "agent.tool.completed",
+                "agent.message",
+                "task.completed",
+            ]
+        );
+        assert_eq!(
+            evs[4].payload["summary"],
+            "file_change: update /work/proj/a.txt"
+        );
+        assert_eq!(evs[4].payload["tool_name"], "file_change");
+        assert_eq!(evs[6].payload["exit_code"], 0);
+    }
+
+    /// Real codex-cli 0.167.0 failing turn (unsupported model).
+    #[test]
+    fn parses_real_codex_0_167_error() {
+        let evs = parse_all(include_str!(
+            "../../tests/fixtures/codex-0.167-real-error.jsonl"
+        ));
+        let tys: Vec<&str> = evs.iter().map(|e| e.event_type.as_str()).collect();
+        assert_eq!(
+            tys,
+            vec![
+                "agent.started",
+                "agent.error",
+                "task.started",
+                "agent.error",
+                "task.failed",
+            ]
+        );
+        let failed = evs.last().unwrap();
+        assert!(
+            failed.payload.to_string().contains("not supported"),
+            "{}",
+            failed.payload
+        );
+    }
 }
