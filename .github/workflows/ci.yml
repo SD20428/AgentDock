@@ -28,7 +28,7 @@ jobs:
         run: cargo clippy --no-default-features --all-targets -- -D warnings
       - name: Rust tests (headless core, supervisor, adapters)
         working-directory: src-tauri
-        run: cargo test --no-default-features
+        run: cargo test --no-default-features --no-fail-fast
       - name: Frontend
         run: |
           npm ci
@@ -53,8 +53,19 @@ jobs:
       - name: Rust clippy (gui)
         working-directory: src-tauri
         run: cargo clippy --all-targets -- -D warnings
+      # --no-fail-fast: one failing binary must not hide the Windows-only
+      # integration tests (in run 42206868184 a lib failure skipped all of them).
       - name: Rust tests (gui feature, Windows-only integration tests with ConPTY)
         working-directory: src-tauri
-        run: cargo test
+        run: cargo test --no-fail-fast
       - name: Release build (no installer)
+        if: always()
         run: npx tauri build --no-bundle
+      - name: Keep the release exe (for manual GUI / E2E checks on this commit)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: agentdock-windows-${{ github.sha }}
+          path: src-tauri/target/release/agentdock.exe
+          if-no-files-found: warn
+          retention-days: 14

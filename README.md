@@ -23,10 +23,12 @@ Verification differs per feature and platform — "implemented" is not "verified
 | Supervisor, Claude hooks, Codex, training JSONL, notifications | yes | yes — GUI E2E + real Claude Code (2); toasts not visually confirmed, real Codex CLI **not** | core only (3–5) |
 | Training CSV / TensorBoard, Workspace Safety, log export/delete | yes | **no** (developed headless) | yes (3) |
 | Review fixes: masking, runtime file 0600, ignored events, observed restart | yes | **no** | yes (4) |
-| Review fixes: project attribution, lifecycle metadata, restore, reconnect, supervisor lock, RPC limits | yes | **no** | yes (5) |
+| Review fixes: project attribution, lifecycle metadata, restore, reconnect, supervisor lock, RPC limits | yes | **no** (CI compile only, 6) | yes (5) |
 
-"Windows 11 verified" refers to the code of that round. No round after round 2 ran on Windows, so the
-**latest commit has not been built or tested on Windows** (GUI, tray, toasts, installer, Windows-only tests).
+"Windows 11 verified" refers to the code of that round. Since round 2 Windows has only been checked by CI
+(round 6, commit `5ef1baf`): the GUI build compiles and passes clippy, vitest passes, but `cargo test` failed
+(fixed in round 6, not yet re-run) and the Windows-only integration tests, GUI, tray, toasts and installer
+have **not** been run on the latest code.
 
 Rounds and exact results: [docs/TEST_PLAN.md](docs/TEST_PLAN.md). Open review items:
 [docs/REVIEW_STATUS_AND_ACTIONS_2026-11-06.md](docs/REVIEW_STATUS_AND_ACTIONS_2026-11-06.md).

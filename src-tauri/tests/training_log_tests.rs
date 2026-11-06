@@ -238,3 +238,79 @@ fn log_spec_validation() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Real PyTorch `torch.utils.tensorboard.SummaryWriter` (not a fixture). Needs a
+/// Python with torch + tensorboard in `AGENTDOCK_TORCH_PYTHON`; skipped otherwise.
+#[cfg(unix)]
+#[test]
+fn real_pytorch_summarywriter_log_follow() {
+    let Ok(py) = std::env::var("AGENTDOCK_TORCH_PYTHON") else {
+        eprintln!("SKIPPED: set AGENTDOCK_TORCH_PYTHON to a python with torch");
+        return;
+    };
+    let dir = tmp("torch-tb");
+    let script = dir.join("train.py");
+    std::fs::write(
+        &script,
+        r#"
+import sys, time, torch
+from torch.utils.tensorboard import SummaryWriter
+w = SummaryWriter(log_dir=sys.argv[1])
+model = torch.nn.Linear(4, 1)
+opt = torch.optim.SGD(model.parameters(), lr=0.1)
+x, y = torch.randn(64, 4), torch.randn(64, 1)
+for epoch in range(1, 7):
+    opt.zero_grad()
+    loss = torch.nn.functional.mse_loss(model(x), y)
+    loss.backward()
+    opt.step()
+    w.add_scalar("Loss/train", loss.item(), epoch)
+    w.add_scalar("Loss/val", loss.item() * 1.1, epoch)
+    w.add_scalar("Accuracy/train", 1.0 / (1.0 + loss.item()), epoch)
+    w.flush()
+    time.sleep(0.2)
+w.close()
+print("torch", torch.__version__)
+"#,
+    )
+    .unwrap();
+    let logs = dir.join("runs");
+    let h = harness();
+    let s = h
+        .mgr
+        .create_session(SessionSpec {
+            log_file: Some(logs.display().to_string()),
+            log_format: Some("tensorboard".into()),
+            ..spec(
+                ShellKind::Posix,
+                &format!(
+                    "'{py}' '{}' '{}'",
+                    script.display(),
+                    logs.join("exp1").display()
+                ),
+            )
+        })
+        .unwrap();
+    let done = wait_terminal(&h.mgr, &s.id, Duration::from_secs(180));
+    assert_eq!(
+        done.state,
+        SessionState::Completed,
+        "{:?}\n{}",
+        done.error,
+        h.mgr.output_text(&s.id).unwrap_or_default()
+    );
+    let tr = done
+        .training
+        .expect("training info from real SummaryWriter");
+    assert_eq!(tr.step, Some(6.0));
+    assert!(
+        tr.loss.is_some() && tr.val_loss.is_some() && tr.accuracy.is_some(),
+        "{tr:?}"
+    );
+    assert!(done.progress.is_none(), "no totals => no percentage");
+    let hist = h.mgr.training_metrics(&s.id);
+    assert_eq!(hist.len(), 6, "{hist:?}");
+    assert_eq!(done.adapter_errors, 0);
+    eprintln!("{}", h.mgr.output_text(&s.id).unwrap_or_default().trim());
+    let _ = std::fs::remove_dir_all(&dir);
+}

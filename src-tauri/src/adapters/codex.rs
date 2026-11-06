@@ -221,4 +221,45 @@ mod tests {
             .is_empty());
         assert!(a.parse_record("{broken", &ctx).is_err());
     }
+
+    /// Output recorded from a real `codex exec --json` run (codex-cli 0.167.0,
+    /// read-only sandbox, one shell command). Not hand-written.
+    #[test]
+    fn parses_real_codex_0_167_output() {
+        let ctx = IngestContext {
+            host_id: "h".into(),
+            project_id: None,
+            session_id: "s".into(),
+        };
+        let a = CodexJsonlAdapter;
+        let real = include_str!("../../tests/fixtures/codex-0.167-real.jsonl");
+        let evs: Vec<AgentDockEvent> = real
+            .lines()
+            .flat_map(|l| a.parse_record(l, &ctx).expect("every real line parses"))
+            .collect();
+        let tys: Vec<&str> = evs.iter().map(|e| e.event_type.as_str()).collect();
+        assert_eq!(
+            tys,
+            vec![
+                "agent.started",
+                "task.started",
+                "agent.message",
+                "agent.tool.started",
+                "agent.tool.completed",
+                "agent.message",
+                "task.completed",
+            ]
+        );
+        let tool = &evs[4].payload;
+        assert_eq!(tool["exit_code"], 0);
+        assert_eq!(tool["success"], true);
+        assert!(
+            tool["summary"].as_str().unwrap().contains("cat note.txt"),
+            "{tool}"
+        );
+        assert_eq!(evs[5].payload["summary"], "done");
+        for e in &evs {
+            e.validate().unwrap();
+        }
+    }
 }

@@ -53,16 +53,36 @@ Copy the record table for each release candidate.
 | G14 | | | | |
 | G15 | | | | |
 
-## Status of the latest commit (2026-11-06, Round 5)
+## Status
 
-| # | Result | Reason |
+### Commit `5ef1baf` — CI run [42206868184](https://github.com/SD20428/AgentManageDock/actions/runs/42206868184) (2026-11-06)
+
+Runners: `ubuntu-latest`, `windows-latest` (image `windows-2025-vs2026` 20261030.294.1); rustc 1.99.1, Node 22.23.4.
+
+| # | Result | Evidence / reason |
 |---|---|---|
-| G1 | PASS (89 tests, fmt, clippy) | WSL 2 Linux, rustc 1.99.1 |
-| G2 | NOT RUN | no Node.js in the environment |
-| G3–G9 | NOT RUN | no Windows toolchain in the environment |
-| G10–G12 | NOT RUN | real CLIs / writers not available; Claude Code last run in round 2 on older code |
-| G13 | partial | automated parts PASS on Linux (`review_regression_tests`, `supervisor_lock_tests`, `rpc_limits_tests`); GUI part NOT RUN |
+| G1 | PASS | linux-headless: fmt, clippy `-D warnings`, 89 Rust tests |
+| G2 | PASS | vitest 19/19 on Linux and Windows; `npm run build` on Linux |
+| G3 | partial | Windows `cargo clippy --all-targets -D warnings` PASS (gui feature compiles, incl. Windows-only tests); `tauri build` skipped after G4 failed |
+| G4 | **FAIL** | `workspace::git::tests::worktree_lifecycle_protects_original`: 8.3 short temp path vs git's long path. Found a real bug behind it (path aliases bypass the "outside the repository" guard) — fixed after `5ef1baf`, see TEST_PLAN.md Round 6. Windows-only integration binaries **did not run** (cargo stopped after the lib failure) |
+| G5–G9 | NOT RUN | need the release exe on a Windows desktop |
+| G10–G12 | NOT RUN | real CLIs / writers not run |
+| G13 | partial | automated parts PASS on Linux; GUI part NOT RUN |
 | G14 | NOT RUN | not measured |
 | G15 | partial | Unix permissions and masking covered by tests; Windows and outbound check NOT RUN |
 
-Release decision: **NO-GO** until G2–G14 are run on one commit.
+### Working tree after `5ef1baf` (not committed / not pushed)
+
+Contains the path-alias fix, CI changes (`--no-fail-fast`, exe artifact), a real-PyTorch test and a real Codex
+fixture. Local WSL 2 Linux:
+
+| # | Result | Evidence / reason |
+|---|---|---|
+| G1 | PASS | 92 tests, fmt, clippy `-D warnings` (one unexplained `tc07` failure in 8 runs, TEST_PLAN Round 6) |
+| G2 | PASS | `npm test` 19/19, `npm run build` (Node 22.11.0) |
+| G11 | partial | adapter PASS on recorded real codex-cli 0.167.0 output (read-only run); file change / error not run |
+| G12 | partial | real PyTorch `SummaryWriter` PASS; TF2 not run (not installed); training JSONL 50 epochs only on Windows round 2 |
+| other | NOT RUN | Windows gates need CI or a Windows toolchain; G10 needs the user's go-ahead |
+
+Release decision: **NO-GO**. GO requires every gate G1–G15 — including the security checks of G15 — to be
+PASS on the same candidate commit; a partial gate (G13, G15) counts as not passed.

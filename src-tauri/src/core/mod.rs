@@ -129,9 +129,13 @@ impl AppCore {
             let norm = |p: &str| p.replace('\\', "/").trim_end_matches('/').to_lowercase();
             let c = norm(cwd);
             let projects = resolver_storage.list_projects().ok()?;
+            // Plain string match first (also for paths of other hosts, e.g. WSL), then
+            // the same with symlinks / Windows 8.3 short names resolved.
             let inside = |root: &str| {
                 let pp = norm(root);
-                c == pp || c.starts_with(&format!("{pp}/"))
+                c == pp
+                    || c.starts_with(&format!("{pp}/"))
+                    || crate::workspace::git::path_within(cwd, root)
             };
             if let Some(p) = projects
                 .iter()

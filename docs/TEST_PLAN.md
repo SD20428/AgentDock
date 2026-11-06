@@ -1,21 +1,27 @@
 # Test Plan & Results
 
-## Current summary (latest run: Round 5, 2026-11-06, Linux headless)
+## Current summary (2026-11-06)
 
-Rounds 1–4 below are **history**: each PASS refers to the code and environment of that round. This table is
-the state of the latest commit.
+Rounds 1–5 below are **history**: each PASS refers to the code and environment of that round. This table is
+the state of the latest commit `5ef1baf` (CI run
+[42206868184](https://github.com/SD20428/AgentManageDock/actions/runs/42206868184)) and of the uncommitted
+Round 6 fix on top of it.
 
-| Check | Latest result | Round / environment |
+| Check | `5ef1baf` (CI) | Round 6 working tree |
 |---|---|---|
-| `cargo test --no-default-features` | **PASS 89** (64 unit + 25 integration) | 5 · WSL 2 Linux |
-| `cargo fmt --check`, `cargo clippy --no-default-features --all-targets` | PASS, 0 warnings | 5 · WSL 2 Linux |
-| Windows-only test binaries (`session_tests`, `agent_tests`, `resource_tests`, `supervisor_tests`) | **not run** (compile to 0 tests on Linux; last run in round 2) | — |
-| `cargo test` with the `gui` feature, `npx tauri build` | **not run** since round 2 | — |
-| `npm test`, `npm run build` | **not run** since round 3 (no Node.js in rounds 4–5; frontend unchanged since) | — |
-| GUI E2E (`scripts/e2e-cdp.mjs`), tray, toasts, installer | **not run** since round 2 (tray, installer never) | — |
-| Real Claude Code | last PASS round 2 (older code) | — |
-| Real Codex CLI, PyTorch / TF2 TensorBoard writers | **never run** (fixtures / tensorboardX only) | — |
-| Event display p95 ≤ 1 s, app memory | **not measured** | — |
+| Linux: `cargo fmt --check`, `clippy --no-default-features --all-targets -D warnings` | PASS | PASS (local WSL 2) |
+| Linux: `cargo test --no-default-features` | PASS 89 | PASS 92 incl. real PyTorch test (local WSL 2; 1 unexplained `tc07` failure in 8 full runs, see Round 6) |
+| `npm test` | PASS 19/19 (Linux, Windows) | PASS 19/19 (local, Node 22.11.0) |
+| `npm run build` | PASS (Linux) | PASS (local) |
+| Windows: `cargo clippy --all-targets -D warnings` (gui feature) | PASS | not run |
+| Windows: `cargo test` (gui feature) | **FAIL** — lib 62/63 (`worktree_lifecycle_protects_original`); Windows-only integration binaries **not run** (cargo stopped) | not run — fix needs a CI run |
+| Windows: `npx tauri build --no-bundle` | skipped (earlier step failed) | not run |
+| GUI E2E (`scripts/e2e-cdp.mjs`), tray, toasts, installer | not run since round 2 (tray, installer never) | not run |
+| Real Claude Code | last PASS round 2 (older code) | not run |
+| Real Codex CLI | never run | adapter PASS on **recorded real** codex-cli 0.167.0 output (read-only run: start, tool, message, complete); file change / error **not** run |
+| Real PyTorch `SummaryWriter` | never run | PASS (torch 2.15.0+cpu, tensorboard 2.21.0, live followed session) |
+| Real TF2 `tf.summary` | never run | not run (TensorFlow not installed) |
+| Event display p95 ≤ 1 s, app memory | not measured | not measured |
 
 PRD scenario coverage (latest automated evidence):
 
@@ -302,3 +308,60 @@ schema 3, supervisor_lock 2, training_log 4, workspace 2), all PASS. `cargo fmt 
 * Frontend: unchanged; `npm test` / `npm run build` not run (no Node.js). New snapshot fields
   (`last_applied_event_at`, `orphan_subagent_stops`) are optional and ignored by the UI.
 * GUI reaction to `output-overflow` / `resync` under real load, and the 1 s p95 latency target.
+
+---
+
+# Round 6 — First Windows CI run, path alias fix (2026-11-06)
+
+Inputs: [REMAINING_WORK.md](REMAINING_WORK.md) (A, F). Environment: CI run 42206868184 on `5ef1baf`
+(`ubuntu-latest`; `windows-latest` image `windows-2025-vs2026` 20261030.294.1; rustc 1.99.1; Node 22.23.4) and
+local WSL 2 Linux 6.18 for the fix. The Windows host of this machine has no Rust, Node.js or Build Tools, so
+nothing was built on it locally.
+
+## CI result on `5ef1baf`
+
+linux-headless: all PASS (fmt, clippy, 89 Rust tests, vitest 19/19, `npm run build`). windows-gui: vitest
+19/19 and `clippy --all-targets` PASS; `cargo test` FAIL:
+
+```
+thread 'workspace::git::tests::worktree_lifecycle_protects_original' panicked at src\workspace\git.rs:442:9:
+assertion failed: path_within(&wt.path, &base.join("repo.worktrees").to_string_lossy())
+test result: FAILED. 62 passed; 1 failed
+```
+
+## Cause and fix
+
+| Item | Content |
+|---|---|
+| Cause | `git::path_within` / `norm` compared path **strings**. On the runner `TEMP` is an 8.3 short path (`C:\Users\RUNNER~1\…`), git reports the long path (`C:/Users/runneradmin/…`): same folder, different strings. |
+| Product impact (reproduced on Linux with a symlink) | `create_worktree`'s guard "worktree must be outside the original repository" was bypassed by an alias of the repo path: a worktree was really created **inside** the repository. Worktree lookup for removal, "session uses this worktree" checks and project resolution (R-01) had the same blind spot. |
+| Fix | `git::resolve` (canonicalize the path or its longest existing ancestor; resolves symlinks and 8.3 names; strips `\\?\`; leaves non-host paths such as WSL `/home/...` on Windows unchanged), `git::same_path`; `path_within` matches the plain or the resolved form; `remove_worktree` lookup uses `same_path`; the project resolver also accepts resolved matches. |
+| Regression test | `workspace::git::tests::path_aliases_do_not_bypass_checks` (Unix, symlink): failed before the fix at the guard (`create_worktree` through the alias succeeded), passes after. On Windows the existing `worktree_lifecycle_protects_original` covers 8.3 names on CI runners. |
+| CI | `cargo test --no-fail-fast` (both jobs) so one failure no longer hides the Windows-only binaries; release exe uploaded as artifact for GUI checks. |
+
+## Real tools on Linux (same round)
+
+Node.js v22.11.0 (in `~/.local/node/bin`, not on the default PATH — it was missed at first), PyTorch in another
+project's venv, `codex` 0.167.0 in WSL.
+
+| Check | Command / test | Result |
+|---|---|---|
+| Frontend | `npm test` (vitest 19/19), `npm run build` (vite, `tsc --noEmit`) | PASS |
+| Real PyTorch writer | `AGENTDOCK_TORCH_PYTHON=<python with torch> cargo test --no-default-features --test training_log_tests real_pytorch_summarywriter_log_follow` — managed session runs a real `torch.utils.tensorboard.SummaryWriter` training loop (6 epochs, `Loss/train`, `Loss/val`, `Accuracy/train`, flush per step); torch 2.15.0+cpu, tensorboard 2.21.0 | PASS: 6 points, loss / val_loss / accuracy, step 6, no percentage, 0 adapter errors. Skipped without the env var (CI) |
+| Real Codex CLI | `codex exec --json --skip-git-repo-check "Run the shell command 'cat note.txt' …"` (read-only sandbox), output kept as `tests/fixtures/codex-0.167-real.jsonl` (no secrets: thread id + token counts only) → `adapters::codex::tests::parses_real_codex_0_167_output` | PASS: `agent.started, task.started, agent.message, agent.tool.started, agent.tool.completed (exit 0), agent.message, task.completed`, all valid v1 |
+| Codex file change / failure, `--full-auto` | not run — running Codex with write access was blocked by this session's permission policy; needs the user's go-ahead | NOT RUN |
+| Real Claude Code hooks | not run (needs the user's go-ahead to start an agent session) | NOT RUN |
+| TF2 `tf.summary` | TensorFlow not installed | NOT RUN |
+
+Local result (WSL 2 Linux): fmt clean, clippy `-D warnings` 0 warnings, Rust **92** PASS (66 unit + 26
+integration, with `AGENTDOCK_TORCH_PYTHON` set; 91 without, the PyTorch test then skips).
+
+Observation: `workspace_tests::tc07_two_agents_in_separate_worktrees` failed **once in 8** full runs at
+`workspace_tests.rs:201` (a worktree session not `COMPLETED`); the panic message was not captured and it did
+not recur in 7 further runs (incl. 4 isolated). Not changed — recorded as a possible timing flake to watch in CI.
+
+## Not verified in this round
+
+* The fix on Windows (needs a new CI run), all Windows-only integration tests, `tauri build`, GUI E2E, tray,
+  toasts, installer, performance (REMAINING_WORK B, D, E) — the GUI is Windows-only and this machine's Windows
+  side has no toolchain. Real Claude hooks, Codex file change / failure, TF2 (C, partly).

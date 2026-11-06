@@ -52,10 +52,59 @@ pub fn norm(p: &str) -> String {
     }
 }
 
-/// `inner` equals `outer` or lies inside it.
+/// Host path as the filesystem sees it, for comparisons: symlinks and (Windows)
+/// 8.3 short names such as `C:\Users\RUNNER~1` are resolved, so two spellings of
+/// one folder compare equal. A path that does not exist yet (a worktree target)
+/// resolves its longest existing ancestor and keeps the rest. Paths that are not
+/// absolute on this host (e.g. WSL paths `/home/...` seen from Windows) and paths
+/// without any existing ancestor are returned unchanged.
+pub fn resolve(p: &str) -> String {
+    let path = Path::new(p.trim());
+    if p.trim().is_empty() || !path.is_absolute() {
+        return p.to_string();
+    }
+    let mut rest: Vec<&std::ffi::OsStr> = vec![];
+    let mut cur = Some(path);
+    while let Some(c) = cur {
+        if let Ok(real) = std::fs::canonicalize(c) {
+            let mut out = real;
+            for part in rest.iter().rev() {
+                out.push(part);
+            }
+            return strip_verbatim(&out.to_string_lossy());
+        }
+        match c.file_name() {
+            Some(name) => rest.push(name),
+            // `..` / root component: give up rather than guess.
+            None => break,
+        }
+        cur = c.parent();
+    }
+    p.to_string()
+}
+
+/// `\\?\C:\x` → `C:\x`, `\\?\UNC\srv\share` → `\\srv\share` (canonicalize on Windows).
+fn strip_verbatim(s: &str) -> String {
+    if let Some(r) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{r}")
+    } else if let Some(r) = s.strip_prefix(r"\\?\") {
+        r.to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+/// Same folder (after `resolve`).
+pub fn same_path(a: &str, b: &str) -> bool {
+    norm(a) == norm(b) || norm(&resolve(a)) == norm(&resolve(b))
+}
+
+/// `inner` equals `outer` or lies inside it (after `resolve`, so an alias of
+/// `outer` cannot get around the check).
 pub fn path_within(inner: &str, outer: &str) -> bool {
-    let (i, o) = (norm(inner), norm(outer));
-    !o.is_empty() && (i == o || i.starts_with(&format!("{o}/")))
+    let within =
+        |i: String, o: String| !o.is_empty() && (i == o || i.starts_with(&format!("{o}/")));
+    within(norm(inner), norm(outer)) || within(norm(&resolve(inner)), norm(&resolve(outer)))
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -324,7 +373,7 @@ pub fn create_worktree(
 pub fn remove_worktree(repo: &Path, path: &str) -> Result<(), String> {
     let repo = toplevel(repo)?;
     let list = list_worktrees(&repo, false)?;
-    let Some(w) = list.iter().find(|w| norm(&w.path) == norm(path)) else {
+    let Some(w) = list.iter().find(|w| same_path(&w.path, path)) else {
         return Err("이 저장소의 Worktree가 아닙니다".into());
     };
     if w.is_main {
@@ -481,6 +530,53 @@ mod tests {
             std::fs::read_to_string(repo.join("untracked.txt")).unwrap(),
             "keep me\n"
         );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The same folder spelled differently (symlink here; 8.3 short names such as
+    /// `C:\Users\RUNNER~1` on Windows) is still the same folder: the "outside the
+    /// repository" guard and worktree lookups must not be bypassed by an alias.
+    #[cfg(unix)]
+    #[test]
+    fn path_aliases_do_not_bypass_checks() {
+        if Command::new("git").arg("--version").output().is_err() {
+            eprintln!("SKIPPED: git not found");
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("agentdock-alias-{}", uuid::Uuid::new_v4()));
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        sh(&repo, &["init", "-q", "-b", "main"]);
+        sh(&repo, &["config", "user.email", "t@example.com"]);
+        sh(&repo, &["config", "user.name", "t"]);
+        std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+        sh(&repo, &["add", "."]);
+        sh(&repo, &["commit", "-q", "-m", "init"]);
+        let alias = base.join("alias");
+        std::os::unix::fs::symlink(&repo, &alias).unwrap();
+
+        // Not yet existing target below an alias of the repository: refused.
+        let inner = alias.join("inner-wt");
+        assert!(create_worktree(&repo, "agent/alias", Some(&inner), None).is_err());
+        assert!(
+            !repo.join("inner-wt").exists(),
+            "nothing created inside the repo"
+        );
+        assert!(path_within(
+            &alias.join("sub").to_string_lossy(),
+            &repo.to_string_lossy()
+        ));
+        assert!(path_within(
+            &repo.to_string_lossy(),
+            &alias.to_string_lossy()
+        ));
+
+        // A worktree is found by an alias of its path (removal by alias works).
+        let wt = create_worktree(&repo, "agent/ok", Some(&base.join("wt")), None).unwrap();
+        let wt_alias = base.join("wt-alias");
+        std::os::unix::fs::symlink(&wt.path, &wt_alias).unwrap();
+        remove_worktree(&repo, &wt_alias.to_string_lossy()).unwrap();
+        assert!(!Path::new(&wt.path).exists());
         let _ = std::fs::remove_dir_all(&base);
     }
 }
