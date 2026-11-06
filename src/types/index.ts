@@ -94,6 +94,7 @@ export interface SubagentInfo {
 }
 
 export interface TrainingInfo {
+  /** started | progress | completed | failed | ended_unconfirmed (session ended without a completion record) */
   status: string;
   epoch: number | null;
   total_epochs: number | null;
@@ -174,9 +175,14 @@ export interface SessionSpec {
   cols?: number;
   rows?: number;
   io_mode?: "pty" | "pipe" | null;
-  adapter?: "codex_jsonl" | "training_jsonl" | "agentdock_jsonl" | null;
+  adapter?: AdapterId | null;
   jsonl_file?: string | null;
+  /** Log file (TensorBoard: file or log folder) followed while the session runs. */
+  log_file?: string | null;
+  log_format?: "jsonl" | "csv" | "tensorboard" | null;
 }
+
+export type AdapterId = "codex_jsonl" | "training_jsonl" | "agentdock_jsonl" | "training_csv" | "training_tensorboard";
 
 export interface Transition {
   session_id: string;
@@ -243,6 +249,44 @@ export interface ProjectInfo extends Project {
   path_exists: boolean | null;
   wsl_path: string | null;
   git: GitInfo | null;
+}
+
+export interface WorktreeSession {
+  id: string;
+  name: string;
+  state: SessionState;
+  agent: string | null;
+}
+
+export interface WorktreeView {
+  path: string;
+  head: string | null;
+  branch: string | null;
+  detached: boolean;
+  is_main: boolean;
+  locked: boolean;
+  prunable: boolean;
+  bare: boolean;
+  exists: boolean;
+  changed_files: number | null;
+  sessions: WorktreeSession[];
+  /** two or more live sessions (at least one AI agent) share this worktree */
+  conflict: boolean;
+}
+
+export interface ChangedFile {
+  status: string;
+  path: string;
+}
+
+export interface GitChanges {
+  branch: string | null;
+  upstream: string | null;
+  ahead: number;
+  behind: number;
+  total: number;
+  files: ChangedFile[];
+  truncated: boolean;
 }
 
 export interface WslStatus {

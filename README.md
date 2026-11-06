@@ -7,7 +7,10 @@ Status (Windows 11, tested): Phase 0–2 plus
 * **Session Supervisor** — sessions run in a background process; the GUI can close/crash/restart and re-attach,
 * **Claude Code hooks** — observed Claude sessions, sub-agent tree, waiting-for-input/approval states,
 * **Codex `exec --json`** and **training JSONL** adapters (determinate progress, loss/accuracy charts, ETA estimate),
-* **Notifications** — in-app list + Windows toasts, per-type toggles, cooldown.
+* **Notifications** — in-app list + Windows toasts, per-type toggles, cooldown,
+* **Training CSV / TensorBoard** log adapters (file follow, no TensorFlow dependency),
+* **Workspace Safety** — Git worktree list/create/remove (non-destructive), per-worktree sessions,
+  conflict-risk display, safe stop warning; event log export (JSONL) and deletion.
 
 See [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md).
 
@@ -26,6 +29,7 @@ npm run tauri dev                 # development
 npx tauri build --no-bundle       # release exe: src-tauri/target/release/agentdock.exe
 npm test                          # frontend tests
 cd src-tauri; cargo test          # Rust unit + integration tests (spawn real PowerShell/CMD/WSL)
+cargo test --no-default-features  # headless core only (also runs on Linux/WSL)
 ```
 
 ## Layout
@@ -38,9 +42,10 @@ cd src-tauri; cargo test          # Rust unit + integration tests (spawn real Po
 | `src-tauri/src/commands/` | GUI side: supervisor connection + Tauri commands |
 | `src-tauri/src/hook.rs` | `agentdock hook claude` forwarder |
 | `examples/train_demo.py` | demo training script emitting training JSONL |
+| `examples/train_log_demo.py` | demo training script writing a CSV log or TensorBoard event log |
 | `src-tauri/src/storage/` | StorageManager (SQLite) |
-| `src-tauri/src/workspace/` | WorkspaceManager (projects, WSL detection, read-only Git) |
-| `src-tauri/src/adapters/` | shell, Claude hooks (+ installer), Codex JSONL, training JSONL |
+| `src-tauri/src/workspace/` | WorkspaceManager (projects, WSL detection), `git` (status, worktrees) |
+| `src-tauri/src/adapters/` | shell, Claude hooks (+ installer), Codex JSONL, training JSONL / CSV, TensorBoard |
 | `src-tauri/src/security/` | secret masking, ANSI stripping |
 | `src-tauri/tests/` | integration tests |
 | `src/` | React UI (`pages/`, `components/`, `stores/`, `services/`, `types/`, `lib/`) |

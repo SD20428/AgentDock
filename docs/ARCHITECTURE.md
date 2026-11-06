@@ -64,5 +64,19 @@ are read-only in the UI. Their working directory is mapped to a registered proje
 
 * New structured source: implement `adapters::IngestAdapter` (line → events) and add it to `line_adapter`,
   or translate a push source (like hooks) into events and call `dispatch`.
-* Linux/macOS: PTY and pipe layers are portable; `kill_tree`, detached spawn and data dir have unix branches
-  (not built/tested yet).
+* File-followed logs (`SessionSpec.log_file` + `log_format`): `jsonl` (line adapter, also applied to stdout),
+  `csv` (`training_csv`, file only), `tensorboard` (`TensorBoardFollower`, binary records, file only).
+* Linux/macOS: PTY and pipe layers are portable; `kill_tree`, detached spawn and data dir have unix branches.
+  The headless part builds and is tested on Linux with `cargo test --no-default-features` (WSL Ubuntu 26.04);
+  the GUI on Linux/macOS is not built/tested.
+
+## Cargo features
+
+`gui` (default) = Tauri GUI (`commands`, tray, window). `--no-default-features` builds only the core,
+supervisor (`--supervisor`) and hook forwarder, without WebView/GTK dependencies.
+
+## Workspace (Phase 5)
+
+`workspace::git` holds every Git command AgentDock runs (see SECURITY.md). RPC: `project_worktrees`,
+`git_changes`, `suggest_worktree_path`, `create_worktree`, `remove_worktree`; logs: `export_events`,
+`delete_events`.

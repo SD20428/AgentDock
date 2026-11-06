@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { api, errorText } from "../services/api";
 import { useApp } from "../stores/AppStore";
-import type { ProjectInfo, ShellKind, ShellOption } from "../types";
+import type { AdapterId, ProjectInfo, ShellKind, ShellOption, WorktreeView } from "../types";
 
 const key = (s: ShellKind) => (s.type === "wsl" ? `wsl:${s.distro ?? ""}` : s.type);
 
@@ -20,8 +20,9 @@ export function NewSessionForm({ projects = [], defaultProjectId = null, onCreat
   const [command, setCommand] = useState("");
   const [cwd, setCwd] = useState("");
   const [projectId, setProjectId] = useState<string>(defaultProjectId ?? "");
-  const [mode, setMode] = useState<"" | "codex_jsonl" | "training_jsonl" | "agentdock_jsonl">("");
-  const [jsonlFile, setJsonlFile] = useState("");
+  const [mode, setMode] = useState<"" | AdapterId>("");
+  const [logFile, setLogFile] = useState("");
+  const [worktrees, setWorktrees] = useState<WorktreeView[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -30,6 +31,13 @@ export function NewSessionForm({ projects = [], defaultProjectId = null, onCreat
   }, []);
 
   const project = useMemo(() => projects.find((p) => p.id === projectId) ?? null, [projects, projectId]);
+
+  // Worktrees of a Git project can be chosen as the working folder (one session per worktree).
+  useEffect(() => {
+    setWorktrees([]);
+    if (!project?.git) return;
+    api.projectWorktrees(project.id).then(setWorktrees).catch(() => {});
+  }, [project]);
 
   // Selecting a project pre-fills its environment and folder.
   useEffect(() => {
@@ -55,7 +63,7 @@ export function NewSessionForm({ projects = [], defaultProjectId = null, onCreat
         cwd: cwd || null,
         project_id: projectId || null,
         adapter: mode || null,
-        jsonl_file: mode === "training_jsonl" && jsonlFile ? jsonlFile : null,
+        log_file: isTraining && logFile ? logFile : null,
       });
       upsertSession(s);
       setCommand("");
@@ -68,6 +76,13 @@ export function NewSessionForm({ projects = [], defaultProjectId = null, onCreat
     }
   };
 
+  const isTraining = mode === "training_jsonl" || mode === "training_csv" || mode === "training_tensorboard";
+  const logPlaceholder =
+    mode === "training_csv"
+      ? "추적할 CSV 로그 파일 (필수) — 첫 줄은 헤더, 예: runs\\train.csv"
+      : mode === "training_tensorboard"
+        ? "TensorBoard 로그 폴더 또는 events.out.tfevents 파일 (필수) — 예: runs"
+        : "(선택) 추적할 JSONL 로그 파일 — 비우면 stdout의 JSON 줄을 해석";
   const input = "rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-sm text-slate-100 placeholder:text-slate-500 focus:border-sky-500 focus:outline-none";
   return (
     <form onSubmit={submit} className="flex flex-col gap-2" data-testid="new-session-form">
@@ -96,7 +111,19 @@ export function NewSessionForm({ projects = [], defaultProjectId = null, onCreat
       {!compact && (
         <div className="grid grid-cols-1 gap-2 md:grid-cols-3">
           <input className={input} name="name" value={name} onChange={(e) => setName(e.target.value)} placeholder="세션 이름 (선택)" />
-          <input className={`${input} font-mono`} name="cwd" value={cwd} onChange={(e) => setCwd(e.target.value)} placeholder="작업 폴더 (선택)" />
+          {worktrees.length > 1 ? (
+            <select className={`${input} font-mono`} name="worktree" value={cwd} onChange={(e) => setCwd(e.target.value)} title="작업 위치 (Git Worktree)">
+              {!worktrees.some((w) => w.path.replace(/\\/g, "/") === cwd.replace(/\\/g, "/")) && <option value={cwd}>{cwd || "작업 폴더"}</option>}
+              {worktrees.map((w) => (
+                <option key={w.path} value={w.path}>
+                  {w.is_main ? "원본" : "worktree"} · ⎇ {w.branch ?? "detached"}
+                  {w.sessions.length > 0 ? ` · 실행 중 ${w.sessions.length}` : ""} — {w.path}
+                </option>
+              ))}
+            </select>
+          ) : (
+            <input className={`${input} font-mono`} name="cwd" value={cwd} onChange={(e) => setCwd(e.target.value)} placeholder="작업 폴더 (선택)" />
+          )}
           <select className={input} value={projectId} onChange={(e) => setProjectId(e.target.value)} name="project">
             <option value="">프로젝트 없음</option>
             {projects.map((p) => (
@@ -113,15 +140,18 @@ export function NewSessionForm({ projects = [], defaultProjectId = null, onCreat
             <option value="">일반 터미널 (PTY)</option>
             <option value="codex_jsonl">Codex — codex exec --json (파이프)</option>
             <option value="training_jsonl">학습 — Training JSONL (파이프)</option>
+            <option value="training_csv">학습 — CSV 로그 파일 추적</option>
+            <option value="training_tensorboard">학습 — TensorBoard 로그 추적</option>
             <option value="agentdock_jsonl">AgentDock Event JSONL (파이프)</option>
           </select>
-          {mode === "training_jsonl" ? (
+          {isTraining ? (
             <input
               className={`${input} font-mono`}
-              name="jsonl_file"
-              value={jsonlFile}
-              onChange={(e) => setJsonlFile(e.target.value)}
-              placeholder="(선택) 추적할 JSONL 로그 파일 — 비우면 stdout의 JSON 줄을 해석"
+              name="log_file"
+              value={logFile}
+              onChange={(e) => setLogFile(e.target.value)}
+              placeholder={logPlaceholder}
+              required={mode !== "training_jsonl"}
             />
           ) : (
             <span className="self-center text-xs text-slate-500">

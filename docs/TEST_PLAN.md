@@ -106,3 +106,54 @@ Agents page timeline, in-app notifications for failure and completion.
 * Hook installation into the real `~/.claude/settings.json` via the Settings button (tested on temp files only).
 * Real Codex CLI (not installed) — fixture only.
 * Tray menu items, installer bundles, Linux/macOS.
+
+---
+
+# Round 3 — Training CSV/TensorBoard, Workspace Safety, log export/delete (2026-11-06)
+
+Environment of this run: **WSL 2 Ubuntu 26.04 (Linux 6.18)**, rustc/cargo 1.99.1, Node 22.11.0, git, Python 3.
+No Windows toolchain was available in this run, so the GUI build and Windows-only tests were **not** run
+(see "Not verified").
+
+## How to run (headless, any OS)
+
+```bash
+cd src-tauri && cargo test --no-default-features   # core, supervisor, adapters (no WebView/GTK needed)
+cargo clippy --no-default-features --all-targets
+npm test && npx tsc --noEmit && npx vite build
+```
+
+## Automated
+
+| Area | Test | Result |
+|---|---|---|
+| CSV adapter | `adapters::training_csv::tests` (column mapping, fixture `training-log.csv`, empty cells, no counters ⇒ no progress, bad rows counted, reset/re-header) | PASS |
+| TensorBoard reader | `adapters::tensorboard::tests` (CRC32C check value, incremental TFRecord + corrupt record recovery, simple_value + TF2 tensor scalars, **real tensorboardX 2.6.5 file**, follower: only new records, grouping by step, partial record, newer run file takes over) | PASS |
+| CSV session (real Python) | `training_log_tests::training_csv_log_follow` (existing header reused, old row skipped, stdout not parsed as CSV, progress 8/8, status `ended_unconfirmed`) | PASS |
+| TensorBoard session (real Python) | `training_log_tests::tensorboard_log_dir_follow` (log folder, 6 steps → 6 points, no % without totals, source `tensorboard`) | PASS |
+| No log ⇒ UNKNOWN | `training_log_tests::training_without_log_shows_no_progress` | PASS |
+| Spec validation | `training_log_tests::log_spec_validation` (TB without log, CSV folder, adapter/format mismatch, unknown format, both fields) | PASS |
+| Git helpers | `workspace::git::tests` (porcelain parsers, path helpers, real repo: create/list/remove, refusals for existing branch / non-empty folder / folder inside repo / bad names / `--orphan` base, dirty + main worktree not removed, branch kept, original uncommitted edits intact) | PASS |
+| **TC-07** | `workspace_tests::tc07_two_agents_in_separate_worktrees` (RPC dispatcher, two Codex-adapter sessions in two worktrees, third session ⇒ conflict flag, remove refused while in use / dirty / main, original checkout unchanged, export + confirm-gated delete) | PASS |
+| Observed session in worktree | `workspace_tests::observed_session_in_worktree_maps_to_project` (Claude hook cwd inside a worktree outside the project folder ⇒ project id) | PASS |
+| Export / delete storage | `storage::tests::export_and_delete_events` (exported lines are valid v1 events; delete by session / project / all) | PASS |
+| Regression (headless) | all other unit tests + `schema_tests` | PASS |
+| Frontend | vitest 19/19, `tsc --noEmit` 0 errors, `vite build` OK | PASS |
+
+Totals on Linux: Rust 59 (50 unit + 9 integration: schema 3, training_log 4, workspace 2), vitest 19.
+`cargo clippy --no-default-features --all-targets`: 0 warnings. `cargo fmt --check`: clean.
+
+Manual: `examples/train_log_demo.py --format tensorboard` output read back with TensorBoard 2.21
+`EventAccumulator` (tags `Loss/train, Loss/val, Accuracy/train, epoch`, values match). PASS
+
+## Not verified in this round
+
+* Windows build with the GUI (`npx tauri build --no-bundle`) after the `gui` feature split — the Tauri code
+  itself is unchanged, only gated by `#[cfg(feature = "gui")]`, but it was not compiled here.
+* Windows-only integration tests (`session_tests`, `agent_tests`, `resource_tests`, `supervisor_tests`;
+  `#![cfg(windows)]`) — compiled out on Linux, not run. `agent_tests::training_jsonl_file_follow` covers the
+  `jsonl_file` compatibility path that was refactored.
+* GUI end-to-end (`scripts/e2e-cdp.mjs`) and the new UI (Worktree panel, CSV/TensorBoard modes, log
+  export/delete buttons, safe-stop warning) — type-checked and bundled, not clicked through.
+* Real PyTorch `torch.utils.tensorboard` and TF2 writers (tensorboardX file and synthetic TF2 tensor records only).
+* Git features for WSL-internal project paths (not supported).

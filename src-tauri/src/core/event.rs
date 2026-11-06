@@ -68,6 +68,8 @@ pub mod sources {
     pub const CLAUDE_HOOK: &str = "claude_hook";
     pub const CODEX_JSONL: &str = "codex_jsonl";
     pub const TRAINING_JSONL: &str = "training_jsonl";
+    pub const TRAINING_CSV: &str = "training_csv";
+    pub const TENSORBOARD: &str = "tensorboard";
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

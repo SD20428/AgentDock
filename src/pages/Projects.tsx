@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { NewSessionForm } from "../components/NewSessionForm";
 import { SessionCard } from "../components/SessionCard";
+import { LogActions } from "../components/LogActions";
+import { WorktreePanel } from "../components/WorktreePanel";
 import { formatTime } from "../lib/status";
 import { api, errorText } from "../services/api";
 import { useApp } from "../stores/AppStore";
@@ -152,6 +154,7 @@ function ProjectDetail({ p, projects, onRemoved }: { p: ProjectInfo; projects: P
           등록 해제 (폴더 유지)
         </button>
       </div>
+      <WorktreePanel p={p} />
       <NewSessionForm projects={projects} defaultProjectId={p.id} />
       <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
         {mine.map((s) => (
@@ -159,7 +162,10 @@ function ProjectDetail({ p, projects, onRemoved }: { p: ProjectInfo; projects: P
         ))}
       </div>
       <div>
-        <h3 className="mb-1 text-sm font-semibold text-slate-300">최근 이벤트</h3>
+        <div className="mb-1 flex items-center justify-between gap-2">
+          <h3 className="text-sm font-semibold text-slate-300">최근 이벤트</h3>
+          <LogActions projectId={p.id} label="프로젝트 로그" onDeleted={() => setEvents([])} />
+        </div>
         <ol className="max-h-48 space-y-0.5 overflow-y-auto font-mono text-[11px] text-slate-400">
           {events.length === 0 && <li className="text-slate-600">이벤트 없음</li>}
           {events.map((e) => (

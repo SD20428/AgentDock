@@ -124,19 +124,31 @@ impl AppCore {
         // Observed sessions (e.g. Claude Code) are attached to the registered
         // project whose folder contains their working directory.
         let resolver_storage = storage.clone();
+        // Worktrees of a registered Git project count as part of that project.
         sessions.set_project_resolver(Box::new(move |cwd: &str| {
             let norm = |p: &str| p.replace('\\', "/").trim_end_matches('/').to_lowercase();
             let c = norm(cwd);
-            resolver_storage
-                .list_projects()
-                .ok()?
-                .into_iter()
-                .filter(|p| {
-                    let pp = norm(&p.path);
-                    c == pp || c.starts_with(&format!("{pp}/"))
-                })
+            let projects = resolver_storage.list_projects().ok()?;
+            let inside = |root: &str| {
+                let pp = norm(root);
+                c == pp || c.starts_with(&format!("{pp}/"))
+            };
+            if let Some(p) = projects
+                .iter()
+                .filter(|p| inside(&p.path))
                 .max_by_key(|p| p.path.len())
-                .map(|p| p.id)
+            {
+                return Some(p.id.clone());
+            }
+            projects
+                .iter()
+                .filter(|p| crate::workspace::is_host_path(&p.path) && Path::new(&p.path).is_dir())
+                .find(|p| {
+                    crate::workspace::git::list_worktrees(Path::new(&p.path), false)
+                        .map(|l| l.iter().any(|w| inside(&w.path)))
+                        .unwrap_or(false)
+                })
+                .map(|p| p.id.clone())
         }));
         Ok(Self {
             host_id,

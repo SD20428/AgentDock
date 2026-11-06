@@ -6,6 +6,7 @@
 //! * `hook claude`: Claude Code hook forwarder (`hook`).
 
 pub mod adapters;
+#[cfg(feature = "gui")]
 pub mod commands;
 pub mod core;
 pub mod hook;
@@ -16,14 +17,20 @@ pub mod storage;
 pub mod supervisor;
 pub mod workspace;
 
+#[cfg(feature = "gui")]
 use std::sync::Arc;
 
+#[cfg(feature = "gui")]
 use tauri::menu::{Menu, MenuItem};
+#[cfg(feature = "gui")]
 use tauri::tray::TrayIconBuilder;
+#[cfg(feature = "gui")]
 use tauri::{Manager, WindowEvent};
 
+#[cfg(feature = "gui")]
 use crate::commands::Gui;
 
+#[cfg(feature = "gui")]
 fn show_main(app: &tauri::AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.show();
@@ -32,6 +39,7 @@ fn show_main(app: &tauri::AppHandle) {
     }
 }
 
+#[cfg(feature = "gui")]
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -117,4 +125,13 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running AgentDock");
+}
+
+/// Headless build: no GUI available.
+#[cfg(not(feature = "gui"))]
+pub fn run() {
+    eprintln!(
+        "AgentDock was built without the GUI (feature \"gui\"); use --supervisor or hook claude."
+    );
+    std::process::exit(2);
 }

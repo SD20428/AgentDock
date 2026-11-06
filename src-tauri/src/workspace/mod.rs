@@ -1,7 +1,9 @@
-//! WorkspaceManager: projects, WSL environment detection and read-only Git info.
+//! WorkspaceManager: projects, WSL environment detection, Git info and
+//! worktrees (see `git` for the exact, non-destructive Git operations).
 //!
-//! Git access is strictly read-only (`rev-parse`, `status --porcelain`).
 //! Unregistering a project never deletes anything on disk.
+
+pub mod git;
 
 use std::path::Path;
 use std::process::Command;
@@ -10,6 +12,16 @@ use std::sync::Arc;
 use serde::Serialize;
 
 use crate::adapters::shell::{is_windows_path, windows_to_wsl_path};
+
+/// A path the host can open directly (Windows path on Windows, absolute POSIX
+/// path elsewhere). WSL-internal paths (`/home/...` on Windows) are not.
+pub fn is_host_path(p: &str) -> bool {
+    if cfg!(windows) {
+        is_windows_path(p)
+    } else {
+        p.starts_with('/')
+    }
+}
 use crate::storage::{Project, StorageManager};
 
 /// Command that does not flash a console window on Windows.
@@ -225,7 +237,7 @@ impl WorkspaceManager {
         Ok(projects
             .into_iter()
             .map(|p| {
-                let host_path = is_windows_path(&p.path);
+                let host_path = is_host_path(&p.path);
                 ProjectInfo {
                     path_exists: host_path.then(|| Path::new(&p.path).is_dir()),
                     wsl_path: if p.environment == "wsl" {
@@ -250,6 +262,21 @@ impl WorkspaceManager {
             .ok()?
             .into_iter()
             .find(|p| p.id == id)
+    }
+
+    /// Project whose folder can be used for Git operations from this host.
+    pub fn git_project(&self, id: &str) -> Result<Project, String> {
+        let p = self.get(id).ok_or("프로젝트를 찾을 수 없습니다")?;
+        if !is_host_path(&p.path) {
+            return Err(
+                "WSL 내부 경로 프로젝트의 Git/Worktree 기능은 아직 지원하지 않습니다 (Windows 경로로 등록하세요)"
+                    .into(),
+            );
+        }
+        if !Path::new(&p.path).is_dir() {
+            return Err(format!("폴더가 존재하지 않습니다: {}", p.path));
+        }
+        Ok(p)
     }
 
     /// Unregister only. The folder on disk is never touched.

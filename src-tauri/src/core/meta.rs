@@ -22,6 +22,7 @@ pub struct SubagentInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct TrainingInfo {
+    /// started | progress | completed | failed | ended_unconfirmed
     pub status: String,
     pub epoch: Option<f64>,
     pub total_epochs: Option<f64>,
@@ -268,6 +269,14 @@ pub fn apply(m: MetaTarget<'_>, ev: &AgentDockEvent, history: &mut Vec<MetricPoi
     if is_terminal_event(&ev.event_type) {
         for s in m.subagents.iter_mut().filter(|s| s.state == "RUNNING") {
             s.state = "UNKNOWN".into();
+        }
+        // The session ended but the log never reported completion or failure
+        // (always the case for CSV / TensorBoard): process exit != training success.
+        if let Some(t) = m.training.as_mut() {
+            if matches!(t.status.as_str(), "started" | "progress") {
+                t.status = "ended_unconfirmed".into();
+                t.eta_secs = None;
+            }
         }
     }
 }

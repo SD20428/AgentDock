@@ -80,8 +80,10 @@ export function Training() {
   return (
     <div className="flex flex-col gap-4">
       <p className="text-sm text-slate-400">
-        세션 생성 시 모드 "학습 — Training JSONL"을 선택하거나 JSONL 로그 파일을 지정하면 Epoch/Step 진행률, Loss, Accuracy를 표시합니다. 로그가 없으면 진행률을 표시하지 않습니다. 예제:
-        <code className="ml-1 text-slate-300">py examples/train_demo.py --epochs 50</code>
+        세션 생성 시 모드 "학습 — Training JSONL / CSV 로그 / TensorBoard"를 선택하고 필요하면 로그 파일(또는 TensorBoard 로그 폴더)을 지정하면 Epoch/Step 진행률, Loss, Accuracy를 표시합니다. 진행률은 보고된 카운터(epoch/total_epochs, step/total_steps)로만 계산하며, 로그가 없거나 전체 수가 없으면 표시하지 않습니다. 예제:
+        <code className="ml-1 text-slate-300">py examples/train_demo.py --epochs 50</code>,
+        <code className="ml-1 text-slate-300">py examples/train_log_demo.py --format csv --log runs\train.csv</code>,
+        <code className="ml-1 text-slate-300">py examples/train_log_demo.py --format tensorboard --log runs\tb</code>
       </p>
       {runs.length === 0 ? (
         <div className="rounded-xl border border-dashed border-slate-800 p-8 text-center text-sm text-slate-500">학습 세션이 없습니다.</div>

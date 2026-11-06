@@ -1,4 +1,5 @@
 import { Fragment, useEffect, useState } from "react";
+import { LogActions } from "../components/LogActions";
 import { ConfidenceTag } from "../components/StateBadge";
 import { formatDateTime } from "../lib/status";
 import { api } from "../services/api";
@@ -29,6 +30,9 @@ export function EventHistory() {
         </button>
         <span className="text-xs text-slate-500">
           {shown.length} / {events.length} (최근 500개, SQLite 저장분)
+        </span>
+        <span className="ml-auto">
+          <LogActions label="전체 로그" onDeleted={reload} />
         </span>
       </div>
       <table className="w-full text-sm" data-table="events">

@@ -24,7 +24,7 @@ use crate::core::session::SessionSpec;
 use crate::core::state::ApplyOutcome;
 use crate::core::{AppCore, AppSettings};
 use crate::paths::RuntimeInfo;
-use crate::workspace::WorkspaceManager;
+use crate::workspace::{git, WorkspaceManager};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Hello {
@@ -168,6 +168,42 @@ pub fn dispatch(
                 .list_transitions(&p_str(p, "session_id")?)
                 .map_err(|e| e.to_string())?,
         ),
+        "export_events" => {
+            let session_id = p_opt(p, "session_id");
+            let project_id = p_opt(p, "project_id");
+            let dir = env.data_dir.join("exports");
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let scope = match (&session_id, &project_id) {
+                (Some(sid), _) => format!("session-{}", safe_name(sid)),
+                (None, Some(pid)) => format!("project-{}", safe_name(pid)),
+                (None, None) => "all".into(),
+            };
+            let path = dir.join(format!(
+                "agentdock-events-{scope}-{}.jsonl",
+                chrono::Local::now().format("%Y%m%d-%H%M%S")
+            ));
+            let mut f =
+                std::io::BufWriter::new(std::fs::File::create(&path).map_err(|e| e.to_string())?);
+            let n = core
+                .storage
+                .export_events_jsonl(session_id.as_deref(), project_id.as_deref(), &mut f)
+                .map_err(|e| e.to_string())?;
+            f.flush().map_err(|e| e.to_string())?;
+            Ok(json!({"path": path.display().to_string(), "count": n}))
+        }
+        "delete_events" => {
+            if p.get("confirm").and_then(Value::as_bool) != Some(true) {
+                return Err("삭제 확인(confirm=true)이 필요합니다".into());
+            }
+            to_value(
+                core.storage
+                    .delete_events(
+                        p_opt(p, "session_id").as_deref(),
+                        p_opt(p, "project_id").as_deref(),
+                    )
+                    .map_err(|e| e.to_string())?,
+            )
+        }
         "ingest_event" => {
             let ev = AgentDockEvent::from_json(&p_str(p, "json")?).map_err(|e| e.to_string())?;
             Ok(json!(outcome_text(s.ingest_event(ev)?)))
@@ -200,6 +236,52 @@ pub fn dispatch(
             p_opt(p, "wsl_distro"),
         )?),
         "unregister_project" => to_value(core.workspace.unregister(&p_str(p, "id")?)?),
+        "project_worktrees" => {
+            let pr = core.workspace.git_project(&p_str(p, "project_id")?)?;
+            let list = git::list_worktrees(Path::new(&pr.path), true)?;
+            to_value(worktrees_with_sessions(list, &s.list_sessions()))
+        }
+        "git_changes" => {
+            let path = p_str(p, "path")?;
+            let limit = p.get("limit").and_then(Value::as_u64).unwrap_or(200) as usize;
+            to_value(git::changes(Path::new(&path), limit)?)
+        }
+        "create_worktree" => {
+            let pr = core.workspace.git_project(&p_str(p, "project_id")?)?;
+            let path = p_opt(p, "path").filter(|x| !x.trim().is_empty());
+            to_value(git::create_worktree(
+                Path::new(&pr.path),
+                &p_str(p, "branch")?,
+                path.as_deref().map(|x| Path::new(x.trim())),
+                p_opt(p, "base").as_deref(),
+            )?)
+        }
+        "suggest_worktree_path" => {
+            let pr = core.workspace.git_project(&p_str(p, "project_id")?)?;
+            let top = git::toplevel(Path::new(&pr.path))?;
+            Ok(json!(git::suggest_worktree_path(
+                &top,
+                &p_str(p, "branch")?
+            )
+            .display()
+            .to_string()))
+        }
+        "remove_worktree" => {
+            let pr = core.workspace.git_project(&p_str(p, "project_id")?)?;
+            let path = p_str(p, "path")?;
+            if let Some(x) = s
+                .list_sessions()
+                .into_iter()
+                .find(|x| x.live && x.cwd.as_deref().is_some_and(|c| git::path_within(c, &path)))
+            {
+                return Err(format!(
+                    "실행 중인 세션이 이 Worktree를 사용 중입니다: {}",
+                    x.name
+                ));
+            }
+            git::remove_worktree(Path::new(&pr.path), &path)?;
+            Ok(Value::Null)
+        }
         "resource_sample" => to_value(core.resources.sample(&s.live_pids())),
         "adapters" => to_value(adapter_catalog()),
         "list_notifications" => {
@@ -255,6 +337,68 @@ pub fn dispatch(
         }
         other => Err(format!("unknown method '{other}'")),
     }
+}
+
+fn safe_name(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(64)
+        .collect()
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WorktreeSession {
+    pub id: String,
+    pub name: String,
+    pub state: String,
+    pub agent: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WorktreeView {
+    #[serde(flatten)]
+    pub worktree: git::WorktreeInfo,
+    /// Live sessions whose working directory is in this worktree.
+    pub sessions: Vec<WorktreeSession>,
+    /// Two or more live sessions (at least one AI agent) share this worktree.
+    pub conflict: bool,
+}
+
+/// Attach live sessions to the worktree containing their cwd (most specific
+/// worktree wins, since linked worktrees may be nested in the main one).
+pub fn worktrees_with_sessions(
+    list: Vec<git::WorktreeInfo>,
+    sessions: &[crate::core::session::SessionSnapshot],
+) -> Vec<WorktreeView> {
+    let mut views: Vec<WorktreeView> = list
+        .into_iter()
+        .map(|w| WorktreeView {
+            worktree: w,
+            sessions: vec![],
+            conflict: false,
+        })
+        .collect();
+    for x in sessions.iter().filter(|x| x.live) {
+        let Some(cwd) = x.cwd.as_deref() else {
+            continue;
+        };
+        if let Some(v) = views
+            .iter_mut()
+            .filter(|v| git::path_within(cwd, &v.worktree.path))
+            .max_by_key(|v| v.worktree.path.len())
+        {
+            v.sessions.push(WorktreeSession {
+                id: x.id.clone(),
+                name: x.name.clone(),
+                state: x.state.as_str().to_string(),
+                agent: x.agent.clone(),
+            });
+        }
+    }
+    for v in views.iter_mut() {
+        v.conflict = v.sessions.len() >= 2 && v.sessions.iter().any(|s| s.agent.is_some());
+    }
+    views
 }
 
 /// Synchronous one-shot call (hook forwarder, liveness checks). Never blocks

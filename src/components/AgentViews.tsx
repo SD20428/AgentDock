@@ -127,6 +127,14 @@ function LineChart({ title, series, testId }: { title: string; series: Array<{ n
   );
 }
 
+const TRAINING_STATUS: Record<string, string> = {
+  started: "시작됨",
+  progress: "진행 중",
+  completed: "완료 (로그 보고)",
+  failed: "실패 (로그 보고)",
+  ended_unconfirmed: "종료 — 학습 완료 미확인",
+};
+
 /** Training metrics: counters, ETA estimate and loss/accuracy charts (PRD FR-07). */
 export function TrainingPanel({ s }: { s: SessionSnapshot }) {
   const [hist, setHist] = useState<MetricPoint[]>([]);
@@ -160,10 +168,15 @@ export function TrainingPanel({ s }: { s: SessionSnapshot }) {
     [hist],
   );
   if (!t) {
-    return <div className="text-sm text-slate-500">학습 로그 이벤트가 없습니다. 로그가 없으면 Epoch·Loss를 알 수 없으므로 표시하지 않습니다.</div>;
+    return (
+      <div className="text-sm text-slate-500" data-training-unknown>
+        <span className="mr-1 rounded bg-slate-700 px-1.5 py-0.5 text-xs text-slate-200">학습 상태 UNKNOWN</span>
+        {s.live ? "아직 학습 로그 이벤트가 없습니다." : "학습 로그가 수신되지 않았습니다 (프로세스 종료 상태만 알 수 있음)."} 로그가 없으면 Epoch·Loss를 알 수 없으므로 표시하지 않습니다.
+      </div>
+    );
   }
   const cells: Array<[string, string]> = [
-    ["상태", t.status],
+    ["상태", TRAINING_STATUS[t.status] ?? t.status],
     ["Epoch", t.epoch !== null ? `${t.epoch}${t.total_epochs ? ` / ${t.total_epochs}` : ""}` : "—"],
     ["Step", t.step !== null ? `${t.step}${t.total_steps ? ` / ${t.total_steps}` : ""}` : "—"],
     ["진행률", s.progress !== null ? `${(s.progress * 100).toFixed(1)}% (보고된 카운터 기준)` : "알 수 없음"],

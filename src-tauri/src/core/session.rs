@@ -22,6 +22,7 @@ use serde_json::json;
 use thiserror::Error;
 
 use crate::adapters::shell::{build_spawn, ShellKind};
+use crate::adapters::tensorboard::TensorBoardFollower;
 use crate::adapters::{line_adapter, IngestAdapter, IngestContext};
 use crate::core::event::{now_rfc3339, sources, types, AgentDockEvent, Confidence};
 use crate::core::event_bus::{BusMessage, EventBus};
@@ -64,12 +65,137 @@ pub struct SessionSpec {
     /// "pty" (default) or "pipe". Adapter sessions default to "pipe".
     #[serde(default)]
     pub io_mode: Option<String>,
-    /// Line adapter applied to stdout: codex_jsonl | training_jsonl | agentdock_jsonl.
+    /// Adapter: codex_jsonl | training_jsonl | agentdock_jsonl (stdout lines),
+    /// training_csv | training_tensorboard (log file; see `log_file`).
     #[serde(default)]
     pub adapter: Option<String>,
     /// JSONL file to follow while the session runs (new lines only).
+    /// Kept for compatibility: same as `log_file` with `log_format: "jsonl"`.
     #[serde(default)]
     pub jsonl_file: Option<String>,
+    /// Log file (or, for TensorBoard, a log directory) to follow while the
+    /// session runs. Only data written after the start is read.
+    #[serde(default)]
+    pub log_file: Option<String>,
+    /// jsonl | csv | tensorboard. Default: from the adapter, else from the path.
+    #[serde(default)]
+    pub log_format: Option<String>,
+}
+
+/// Format of a followed log file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogFormat {
+    Jsonl,
+    Csv,
+    TensorBoard,
+}
+
+impl LogFormat {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "jsonl" => Some(Self::Jsonl),
+            "csv" => Some(Self::Csv),
+            "tensorboard" => Some(Self::TensorBoard),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Jsonl => "jsonl",
+            Self::Csv => "csv",
+            Self::TensorBoard => "tensorboard",
+        }
+    }
+
+    /// Guess from the path: `*.csv` → CSV, a directory or `*tfevents*` → TensorBoard.
+    pub fn guess(path: &std::path::Path) -> Self {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        if name.ends_with(".csv") {
+            Self::Csv
+        } else if path.is_dir() || name.contains("tfevents") {
+            Self::TensorBoard
+        } else {
+            Self::Jsonl
+        }
+    }
+
+    fn default_adapter(self) -> &'static str {
+        match self {
+            Self::Jsonl => "training_jsonl",
+            Self::Csv => "training_csv",
+            Self::TensorBoard => "training_tensorboard",
+        }
+    }
+}
+
+/// Adapter id and followed log (path, format) resolved from a spec.
+pub type ResolvedLog = (Option<String>, Option<(PathBuf, LogFormat)>);
+
+/// Resolved (adapter, followed log) of a spec. Pure, so it can be unit tested.
+pub fn resolve_log_spec(spec: &SessionSpec) -> Result<ResolvedLog, String> {
+    let nonempty = |v: &Option<String>| {
+        v.as_deref()
+            .map(str::trim)
+            .filter(|x| !x.is_empty())
+            .map(str::to_string)
+    };
+    let adapter = nonempty(&spec.adapter);
+    let log_file = nonempty(&spec.log_file);
+    let jsonl_file = nonempty(&spec.jsonl_file);
+    if log_file.is_some() && jsonl_file.is_some() {
+        return Err("use either log_file or jsonl_file".into());
+    }
+    if let Some(a) = &adapter {
+        if !ADAPTERS.contains(&a.as_str()) {
+            return Err(format!("unknown adapter '{a}'"));
+        }
+    }
+    let explicit = match nonempty(&spec.log_format) {
+        Some(f) => Some(LogFormat::parse(&f).ok_or(format!("unknown log_format '{f}'"))?),
+        None if jsonl_file.is_some() => Some(LogFormat::Jsonl),
+        None => None,
+    };
+    let Some(path) = log_file.or(jsonl_file).map(PathBuf::from) else {
+        if matches!(
+            adapter.as_deref(),
+            Some("training_tensorboard" | "training_csv")
+        ) {
+            return Err("이 어댑터에는 추적할 로그 파일/폴더(log_file)가 필요합니다".into());
+        }
+        if explicit.is_some() {
+            return Err("log_format requires log_file".into());
+        }
+        return Ok((adapter, None));
+    };
+    if path.as_os_str().len() > 1024 {
+        return Err("invalid log_file".into());
+    }
+    let format = explicit.unwrap_or_else(|| match adapter.as_deref() {
+        Some("training_csv") => LogFormat::Csv,
+        Some("training_tensorboard") => LogFormat::TensorBoard,
+        Some(_) => LogFormat::Jsonl,
+        None => LogFormat::guess(&path),
+    });
+    let adapter = adapter.unwrap_or_else(|| format.default_adapter().to_string());
+    let ok = match format {
+        LogFormat::Jsonl => !matches!(adapter.as_str(), "training_csv" | "training_tensorboard"),
+        LogFormat::Csv => adapter == "training_csv",
+        LogFormat::TensorBoard => adapter == "training_tensorboard",
+    };
+    if !ok {
+        return Err(format!(
+            "adapter '{adapter}' cannot read a {} log",
+            format.as_str()
+        ));
+    }
+    if path.is_dir() && format != LogFormat::TensorBoard {
+        return Err("log_file is a directory (only TensorBoard accepts a log folder)".into());
+    }
+    Ok((Some(adapter), Some((path, format))))
 }
 
 fn default_io_mode() -> String {
@@ -240,6 +366,10 @@ struct FileTail {
     path: Option<PathBuf>,
     offset: u64,
     partial: String,
+    /// Set for TensorBoard logs (binary records instead of lines).
+    tensorboard: Option<TensorBoardFollower>,
+    /// TensorBoard errors already counted in `adapter_errors`.
+    tb_errors_seen: u64,
 }
 
 struct Entry {
@@ -248,7 +378,11 @@ struct Entry {
     writer: Mutex<Option<Box<dyn Write + Send>>>,
     master: Mutex<Option<Arc<PtyMaster>>>,
     killer: Mutex<Option<Box<dyn Killer>>>,
+    /// Adapter for stdout lines.
     adapter: Option<Box<dyn IngestAdapter>>,
+    /// Adapter for the followed log file when it differs from the stdout one
+    /// (CSV: stdout lines must not be mistaken for the CSV header).
+    file_adapter: Option<Box<dyn IngestAdapter>>,
     tail: Mutex<FileTail>,
     metrics: Mutex<Vec<MetricPoint>>,
     dirty: AtomicBool,
@@ -260,6 +394,15 @@ struct Entry {
 
 impl Entry {
     fn new(meta: SessionSnapshot, max: usize, adapter: Option<Box<dyn IngestAdapter>>) -> Self {
+        Self::with_file_adapter(meta, max, adapter, None)
+    }
+
+    fn with_file_adapter(
+        meta: SessionSnapshot,
+        max: usize,
+        adapter: Option<Box<dyn IngestAdapter>>,
+        file_adapter: Option<Box<dyn IngestAdapter>>,
+    ) -> Self {
         Self {
             meta: Mutex::new(meta),
             output: Mutex::new(OutputBuffer::new(max)),
@@ -267,6 +410,7 @@ impl Entry {
             master: Mutex::new(None),
             killer: Mutex::new(None),
             adapter,
+            file_adapter,
             tail: Mutex::new(FileTail::default()),
             metrics: Mutex::new(Vec::new()),
             dirty: AtomicBool::new(false),
@@ -320,7 +464,13 @@ pub struct SessionManager {
     inner: Arc<Inner>,
 }
 
-const ADAPTERS: [&str; 3] = ["codex_jsonl", "training_jsonl", "agentdock_jsonl"];
+const ADAPTERS: [&str; 5] = [
+    "codex_jsonl",
+    "training_jsonl",
+    "agentdock_jsonl",
+    "training_csv",
+    "training_tensorboard",
+];
 
 impl SessionManager {
     pub fn new(
@@ -706,19 +856,7 @@ impl SessionManager {
     pub fn create_session(&self, spec: SessionSpec) -> Result<SessionSnapshot, SessionError> {
         let cols = spec.cols.unwrap_or(120);
         let rows = spec.rows.unwrap_or(30);
-        let adapter_id = spec.adapter.clone().filter(|a| !a.is_empty()).or_else(|| {
-            spec.jsonl_file
-                .as_ref()
-                .filter(|f| !f.trim().is_empty())
-                .map(|_| "training_jsonl".to_string())
-        });
-        if let Some(a) = &adapter_id {
-            if !ADAPTERS.contains(&a.as_str()) {
-                return Err(SessionError::InvalidRequest(format!(
-                    "unknown adapter '{a}'"
-                )));
-            }
-        }
+        let (adapter_id, log) = resolve_log_spec(&spec).map_err(SessionError::InvalidRequest)?;
         let io_mode = match spec.io_mode.as_deref().filter(|m| !m.is_empty()) {
             Some("pty") => "pty",
             Some("pipe") => "pipe",
@@ -730,17 +868,6 @@ impl SessionManager {
             None if adapter_id.is_some() => "pipe",
             None => "pty",
         };
-        let jsonl_file = spec
-            .jsonl_file
-            .as_deref()
-            .map(str::trim)
-            .filter(|f| !f.is_empty())
-            .map(PathBuf::from);
-        if let Some(f) = &jsonl_file {
-            if f.as_os_str().len() > 1024 || f.is_dir() {
-                return Err(SessionError::InvalidRequest("invalid jsonl_file".into()));
-            }
-        }
         let req = build_spawn(
             &spec.shell,
             spec.command.as_deref(),
@@ -766,7 +893,9 @@ impl SessionManager {
         let id = uuid::Uuid::new_v4().to_string();
         let agent = match adapter_id.as_deref() {
             Some("codex_jsonl") => Some("codex".to_string()),
-            Some("training_jsonl") => Some("training".to_string()),
+            Some("training_jsonl" | "training_csv" | "training_tensorboard") => {
+                Some("training".to_string())
+            }
             _ => None,
         };
         let snap = SessionSnapshot {
@@ -810,16 +939,39 @@ impl SessionManager {
             adapter_errors: 0,
         };
         let max = self.inner.settings.read().unwrap().output_buffer_bytes;
-        let live = Arc::new(Entry::new(
+        // CSV and TensorBoard logs are read from the file only; stdout stays a
+        // plain terminal stream. JSONL is parsed from both (non-JSON lines are ignored).
+        let (stdout_adapter, file_adapter) = match log.as_ref().map(|l| l.1) {
+            Some(LogFormat::Csv) => (None, adapter_id.as_deref().and_then(line_adapter)),
+            Some(LogFormat::TensorBoard) => (None, None),
+            _ => (adapter_id.as_deref().and_then(line_adapter), None),
+        };
+        let live = Arc::new(Entry::with_file_adapter(
             snap.clone(),
             max,
-            adapter_id.as_deref().and_then(line_adapter),
+            stdout_adapter,
+            file_adapter,
         ));
-        if let Some(f) = &jsonl_file {
+        if let Some((f, format)) = &log {
             let mut t = live.tail.lock().unwrap();
-            // Follow only lines written after the session starts.
-            t.offset = std::fs::metadata(f).map(|m| m.len()).unwrap_or(0);
             t.path = Some(f.clone());
+            if *format == LogFormat::TensorBoard {
+                t.tensorboard = Some(TensorBoardFollower::new(f));
+            } else {
+                // Follow only lines written after the session starts.
+                t.offset = std::fs::metadata(f).map(|m| m.len()).unwrap_or(0);
+                if *format == LogFormat::Csv && t.offset > 0 {
+                    // An existing CSV keeps its header: read it so new rows can be mapped.
+                    if let (Some(a), Some(h)) = (&live.file_adapter, read_first_line(f)) {
+                        let ctx = IngestContext {
+                            host_id: self.inner.host_id.clone(),
+                            project_id: None,
+                            session_id: id.clone(),
+                        };
+                        let _ = a.parse_record(&h, &ctx);
+                    }
+                }
+            }
         }
         self.inner.engine.lock().unwrap().register(&id);
         self.inner
@@ -833,7 +985,7 @@ impl SessionManager {
             &snap,
             types::SESSION_STARTED,
             Confidence::Observed,
-            json!({"shell": snap.shell_label, "command": snap.command, "cwd": snap.cwd, "managed": true, "io_mode": io_mode, "adapter": adapter_id}),
+            json!({"shell": snap.shell_label, "command": snap.command, "cwd": snap.cwd, "managed": true, "io_mode": io_mode, "adapter": adapter_id, "log_format": log.as_ref().map(|l| l.1.as_str())}),
         ));
 
         let proc = match self.inner.procs.spawn(&req) {
@@ -895,8 +1047,8 @@ impl SessionManager {
                 .map_err(|e| SessionError::Io(e.to_string()))?;
         }
 
-        // File follower for jsonl_file.
-        if jsonl_file.is_some() {
+        // File follower for the log file.
+        if log.is_some() {
             let mgr = self.clone();
             let live = live.clone();
             let id = id.clone();
@@ -904,7 +1056,7 @@ impl SessionManager {
                 .name(format!("session-tail-{id}"))
                 .spawn(move || {
                     while !live.ended.load(Ordering::Acquire) {
-                        mgr.drain_tail(&id, &live);
+                        mgr.drain_tail(&id, &live, false);
                         thread::sleep(Duration::from_millis(300));
                     }
                 })
@@ -944,6 +1096,16 @@ impl SessionManager {
 
     fn feed_lines(&self, id: &str, live: &Entry, lines: Vec<String>) {
         let Some(adapter) = &live.adapter else { return };
+        self.feed_lines_with(id, live, adapter.as_ref(), lines);
+    }
+
+    fn feed_lines_with(
+        &self,
+        id: &str,
+        live: &Entry,
+        adapter: &dyn IngestAdapter,
+        lines: Vec<String>,
+    ) {
         if lines.is_empty() {
             return;
         }
@@ -964,8 +1126,45 @@ impl SessionManager {
         }
     }
 
-    /// Read new complete lines from the followed JSONL file.
-    fn drain_tail(&self, id: &str, live: &Entry) {
+    /// TensorBoard logs: read new records, dispatch one event per completed step.
+    /// Returns false when the session does not follow a TensorBoard log.
+    fn drain_tensorboard(&self, id: &str, live: &Entry, last: bool) -> bool {
+        let (payloads, new_errors) = {
+            let mut t = live.tail.lock().unwrap();
+            let seen = t.tb_errors_seen;
+            let Some(tb) = t.tensorboard.as_mut() else {
+                return false;
+            };
+            let payloads = if last { tb.finish() } else { tb.poll() };
+            let errors = tb.errors;
+            t.tb_errors_seen = errors;
+            (payloads, errors.saturating_sub(seen))
+        };
+        if new_errors > 0 {
+            live.meta.lock().unwrap().adapter_errors += new_errors;
+            live.dirty.store(true, Ordering::Release);
+        }
+        let ctx = self.ingest_ctx(id, live);
+        for p in payloads {
+            self.dispatch(AgentDockEvent::new(
+                &ctx.host_id,
+                ctx.project_id.clone(),
+                &ctx.session_id,
+                sources::TENSORBOARD,
+                types::TRAINING_PROGRESS,
+                Confidence::Observed,
+                serde_json::Value::Object(p),
+            ));
+        }
+        true
+    }
+
+    /// Read new data from the followed log file. `last` = final read at exit.
+    fn drain_tail(&self, id: &str, live: &Entry, last: bool) {
+        if self.drain_tensorboard(id, live, last) {
+            return;
+        }
+        let file_adapter = live.file_adapter.as_deref().or(live.adapter.as_deref());
         let lines = {
             let mut t = live.tail.lock().unwrap();
             let Some(path) = t.path.clone() else { return };
@@ -974,9 +1173,12 @@ impl SessionManager {
             };
             let len = f.metadata().map(|m| m.len()).unwrap_or(0);
             if len < t.offset {
-                // Truncated / rotated: start over.
+                // Truncated / rotated: start over (a CSV header is read again).
                 t.offset = 0;
                 t.partial.clear();
+                if let Some(a) = file_adapter {
+                    a.reset();
+                }
             }
             if len == t.offset || f.seek(SeekFrom::Start(t.offset)).is_err() {
                 return;
@@ -1001,7 +1203,9 @@ impl SessionManager {
             }
             lines
         };
-        self.feed_lines(id, live, lines);
+        if let Some(a) = file_adapter {
+            self.feed_lines_with(id, live, a, lines);
+        }
     }
 
     fn on_output(&self, id: &str, live: &Entry, msg: OutputMsg) {
@@ -1106,7 +1310,7 @@ impl SessionManager {
             self.feed_lines(id, live, vec![rest]);
         }
         // Final read of the followed file before the exit is recorded.
-        self.drain_tail(id, live);
+        self.drain_tail(id, live, true);
         live.ended.store(true, Ordering::Release);
         live.writer.lock().unwrap().take();
         live.killer.lock().unwrap().take();
@@ -1333,6 +1537,19 @@ impl SessionManager {
             .delete_session(id)
             .map_err(|e| SessionError::Io(e.to_string()))
     }
+}
+
+/// First line of a file (at most 64 KB), without the line break.
+fn read_first_line(path: &std::path::Path) -> Option<String> {
+    let mut buf = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(64 * 1024)
+        .read_to_end(&mut buf)
+        .ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    let line = text.lines().next()?.trim().to_string();
+    (!line.is_empty()).then_some(line)
 }
 
 fn contains(hay: &[u8], needle: &[u8]) -> bool {

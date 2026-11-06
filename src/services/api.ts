@@ -5,6 +5,7 @@ import type {
   AppInfo,
   AppNotification,
   AppSettings,
+  GitChanges,
   HookStatus,
   MetricPoint,
   Project,
@@ -15,6 +16,7 @@ import type {
   ShellOption,
   SupervisorStatus,
   TransitionRecord,
+  WorktreeView,
   WslStatus,
 } from "../types";
 
@@ -53,6 +55,16 @@ export const api = {
   registerProject: (name: string, path: string, environment: string, wslDistro: string | null) =>
     rpc<Project>("register_project", { name, path, environment, wsl_distro: wslDistro }),
   unregisterProject: (id: string) => rpc<boolean>("unregister_project", { id }),
+  projectWorktrees: (projectId: string) => rpc<WorktreeView[]>("project_worktrees", { project_id: projectId }),
+  gitChanges: (path: string, limit = 200) => rpc<GitChanges>("git_changes", { path, limit }),
+  suggestWorktreePath: (projectId: string, branch: string) => rpc<string>("suggest_worktree_path", { project_id: projectId, branch }),
+  createWorktree: (projectId: string, branch: string, path: string | null, base: string | null) =>
+    rpc<WorktreeView>("create_worktree", { project_id: projectId, branch, path, base }),
+  removeWorktree: (projectId: string, path: string) => rpc<void>("remove_worktree", { project_id: projectId, path }),
+  exportEvents: (opts: { sessionId?: string; projectId?: string } = {}) =>
+    rpc<{ path: string; count: number }>("export_events", { session_id: opts.sessionId ?? null, project_id: opts.projectId ?? null }),
+  deleteEvents: (opts: { sessionId?: string; projectId?: string } = {}) =>
+    rpc<number>("delete_events", { session_id: opts.sessionId ?? null, project_id: opts.projectId ?? null, confirm: true }),
   resourceSample: () => rpc<ResourceSample>("resource_sample"),
   adapters: () => rpc<AdapterInfo[]>("adapters"),
   listNotifications: (limit = 100) => rpc<AppNotification[]>("list_notifications", { limit }),

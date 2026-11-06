@@ -35,7 +35,7 @@ v1 additions (proposed, needed to express PRD states explicitly):
 
 Informational types (stored, no state change): `agent.message`, `agent.plan`, `agent.error`,
 `agent.notification`, `agent.compact`, `agent.hook`, `agent.codex.*`. Sources added: `claude_hook`,
-`codex_jsonl`, `training_jsonl`. Adapter mappings: [INTEGRATIONS.md](INTEGRATIONS.md).
+`codex_jsonl`, `training_jsonl`, `training_csv`, `tensorboard`. Adapter mappings: [INTEGRATIONS.md](INTEGRATIONS.md).
 
 Unknown event types are **stored** but never change session state.
 

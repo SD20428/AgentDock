@@ -24,6 +24,8 @@ pub enum StorageError {
     Sqlite(#[from] rusqlite::Error),
     #[error("serialization: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
 }
 
 pub type Result<T> = std::result::Result<T, StorageError>;
@@ -429,13 +431,56 @@ impl StorageManager {
         Ok(c.execute("DELETE FROM notifications", [])?)
     }
 
-    /// Delete events of one session or all events (log deletion, PRD 8.3).
-    pub fn delete_events(&self, session_id: Option<&str>) -> Result<usize> {
+    /// Delete events (and recorded state transitions) of one session, of one
+    /// project, or everything when both filters are None (log deletion, PRD 8.3).
+    /// Returns the number of deleted events.
+    pub fn delete_events(
+        &self,
+        session_id: Option<&str>,
+        project_id: Option<&str>,
+    ) -> Result<usize> {
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction()?;
+        // Transitions have no project column: delete those of the project's sessions.
+        tx.execute(
+            "DELETE FROM state_transitions WHERE (?1 IS NULL OR session_id = ?1)
+               AND (?2 IS NULL OR session_id IN (SELECT DISTINCT session_id FROM events WHERE project_id = ?2)
+                               OR session_id IN (SELECT id FROM sessions WHERE project_id = ?2))",
+            params![session_id, project_id],
+        )?;
+        let n = tx.execute(
+            "DELETE FROM events WHERE (?1 IS NULL OR session_id = ?1) AND (?2 IS NULL OR project_id = ?2)",
+            params![session_id, project_id],
+        )?;
+        tx.commit()?;
+        Ok(n)
+    }
+
+    /// Write matching events as JSONL (oldest first) — each line is a valid
+    /// AgentDock Event v1 object. Returns the number of lines written.
+    pub fn export_events_jsonl(
+        &self,
+        session_id: Option<&str>,
+        project_id: Option<&str>,
+        out: &mut dyn std::io::Write,
+    ) -> Result<usize> {
         let c = self.conn.lock().unwrap();
-        Ok(c.execute(
-            "DELETE FROM events WHERE (?1 IS NULL OR session_id = ?1)",
-            params![session_id],
-        )?)
+        let mut stmt = c.prepare(
+            "SELECT event_id, schema_version, timestamp, host_id, project_id, session_id, parent_session_id, source, event_type, confidence, payload
+             FROM events
+             WHERE (?1 IS NULL OR session_id = ?1) AND (?2 IS NULL OR project_id = ?2)
+             ORDER BY timestamp ASC, rowid ASC",
+        )?;
+        let mut rows = stmt.query(params![session_id, project_id])?;
+        let mut n = 0;
+        while let Some(r) = rows.next()? {
+            let ev = Self::row_to_event(r)?;
+            let line = serde_json::to_string(&ev)?;
+            out.write_all(line.as_bytes())?;
+            out.write_all(b"\n")?;
+            n += 1;
+        }
+        Ok(n)
     }
 
     // ---- projects ----
@@ -532,6 +577,46 @@ mod tests {
         let only = s.list_events(Some("s1"), None, 10).unwrap();
         assert_eq!(only.len(), 1);
         assert_eq!(only[0], ev);
+    }
+
+    #[test]
+    fn export_and_delete_events() {
+        let s = StorageManager::open_in_memory().unwrap();
+        let mk = |sid: &str, pid: Option<&str>| {
+            AgentDockEvent::new(
+                "h",
+                pid.map(str::to_string),
+                sid,
+                "agentdock_core",
+                "session.started",
+                Confidence::Observed,
+                serde_json::json!({"token": "x"}),
+            )
+        };
+        for (sid, pid) in [
+            ("a", Some("p1")),
+            ("a", Some("p1")),
+            ("b", Some("p2")),
+            ("c", None),
+        ] {
+            s.insert_event(&mk(sid, pid)).unwrap();
+        }
+        let mut buf = Vec::new();
+        assert_eq!(
+            s.export_events_jsonl(None, Some("p1"), &mut buf).unwrap(),
+            2
+        );
+        let text = String::from_utf8(buf).unwrap();
+        for line in text.lines() {
+            AgentDockEvent::from_json(line).expect("exported line is a valid v1 event");
+        }
+        let mut all = Vec::new();
+        assert_eq!(s.export_events_jsonl(None, None, &mut all).unwrap(), 4);
+        assert_eq!(s.delete_events(Some("b"), None).unwrap(), 1);
+        assert_eq!(s.delete_events(None, Some("p1")).unwrap(), 2);
+        assert_eq!(s.count_events(None).unwrap(), 1);
+        assert_eq!(s.delete_events(None, None).unwrap(), 1);
+        assert_eq!(s.count_events(None).unwrap(), 0);
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //!
 //! * `shell`  — implemented: PowerShell / pwsh / CMD / WSL managed sessions.
 //! * `ingest` — extension point for structured event sources (Claude Code
-//!   hooks, Codex `exec --json`, training JSONL). Adapters translate their
+//!   hooks, Codex `exec --json`, training JSONL / CSV, TensorBoard). Adapters translate their
 //!   native records into `AgentDockEvent`s and hand them to
 //!   `SessionManager::ingest_event`, so the SessionManager never needs to
 //!   change when a new adapter is added.
@@ -11,7 +11,9 @@ pub mod claude;
 pub mod claude_install;
 pub mod codex;
 pub mod shell;
+pub mod tensorboard;
 pub mod training;
+pub mod training_csv;
 
 use serde::Serialize;
 
@@ -32,6 +34,8 @@ pub struct AdapterInfo {
 pub trait IngestAdapter: Send + Sync {
     fn id(&self) -> &'static str;
     fn parse_record(&self, line: &str, ctx: &IngestContext) -> Result<Vec<AgentDockEvent>, String>;
+    /// Forget per-stream state (e.g. a CSV header) when the source was truncated.
+    fn reset(&self) {}
 }
 
 #[derive(Debug, Clone)]
@@ -46,6 +50,7 @@ pub fn line_adapter(id: &str) -> Option<Box<dyn IngestAdapter>> {
     match id {
         "codex_jsonl" => Some(Box::new(codex::CodexJsonlAdapter)),
         "training_jsonl" => Some(Box::new(training::TrainingJsonlAdapter)),
+        "training_csv" => Some(Box::new(training_csv::TrainingCsvAdapter::new())),
         "agentdock_jsonl" => Some(Box::new(AgentDockJsonlAdapter)),
         _ => None,
     }
@@ -94,7 +99,8 @@ pub fn adapter_catalog() -> Vec<AdapterInfo> {
         ),
         a("codex_jsonl", "Codex CLI (exec --json)", vec!["thread.started", "turn.*", "item.* (command_execution, file_change, mcp_tool_call, web_search, todo_list, agent_message)"]),
         a("training_jsonl", "Training JSONL", vec!["training.started", "training.progress", "training.completed", "training.failed"]),
-        AdapterInfo { id: "training_csv", name: "Training CSV / TensorBoard", status: "planned", planned_events: vec!["CSV 로그", "TensorBoard 이벤트 로그"] },
+        a("training_csv", "Training CSV log", vec!["header row + numeric rows → training.progress"]),
+        a("training_tensorboard", "TensorBoard event log", vec!["scalar summaries (simple_value / scalar tensor) → training.progress"]),
     ]
 }
 

@@ -1,6 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { ProgressRing } from "../components/ProgressRing";
 import { AgentTimeline, SubagentTree, TrainingPanel } from "../components/AgentViews";
+import { LogActions } from "../components/LogActions";
 import { ShellIcon } from "../components/ShellIcon";
 import { ConfidenceTag, StateBadge } from "../components/StateBadge";
 import { useNow } from "../hooks/useNow";
@@ -66,8 +67,20 @@ function SessionDetail({ s }: { s: SessionSnapshot }) {
   }, [s.id]);
   useEffect(reload, [reload, s.state, s.live, s.last_event_at]);
 
+  // Safe stop (PRD Phase 5): an agent session working in a Git folder with
+  // uncommitted changes needs a second click. Stopping never touches files.
+  const [stopWarning, setStopWarning] = useState<number | null>(null);
+  useEffect(() => setStopWarning(null), [s.id]);
   const stop = async () => {
     setError(null);
+    if (stopWarning === null && s.agent && s.cwd) {
+      const pending = await api.gitChanges(s.cwd, 0).then((c) => c.total).catch(() => 0);
+      if (pending > 0) {
+        setStopWarning(pending);
+        return;
+      }
+    }
+    setStopWarning(null);
     try {
       await api.stopSession(s.id);
     } catch (e) {
@@ -116,6 +129,14 @@ function SessionDetail({ s }: { s: SessionSnapshot }) {
             <span className="truncate">{s.state_reason}</span>
           </div>
           {s.error && <div className="mt-1 text-sm text-rose-300">{s.error}</div>}
+          {stopWarning !== null && s.live && (
+            <div className="mt-1 text-sm text-amber-300" data-stop-warning>
+              ⚠ 작업 폴더에 커밋되지 않은 변경 {stopWarning}개가 있습니다. 중지해도 파일은 그대로 남지만, 에이전트가 작업 도중 멈출 수 있습니다.{" "}
+              <button type="button" className="underline" onClick={() => setStopWarning(null)}>
+                취소
+              </button>
+            </div>
+          )}
         </div>
         <div className="flex shrink-0 gap-2">
           {!observed && (
@@ -130,7 +151,7 @@ function SessionDetail({ s }: { s: SessionSnapshot }) {
           )}
           {s.live && !observed ? (
             <button type="button" data-action="stop" onClick={stop} className="rounded-md bg-rose-700 px-3 py-1.5 text-sm text-white hover:bg-rose-600">
-              중지
+              {stopWarning !== null ? "그래도 중지" : "중지"}
             </button>
           ) : (
             <button type="button" data-action="remove" onClick={remove} className="rounded-md border border-slate-700 px-3 py-1.5 text-sm text-slate-400 hover:bg-slate-800">
@@ -165,7 +186,10 @@ function SessionDetail({ s }: { s: SessionSnapshot }) {
                 </li>
               ))}
             </ol>
-            <h3 className="mb-1 mt-3 text-sm font-semibold text-slate-300">이벤트 ({events.length})</h3>
+            <div className="mb-1 mt-3 flex items-center justify-between gap-2">
+              <h3 className="text-sm font-semibold text-slate-300">이벤트 ({events.length})</h3>
+              <LogActions sessionId={s.id} label="세션 로그" onDeleted={reload} />
+            </div>
             <ol className="max-h-24 space-y-1 overflow-y-auto font-mono text-[11px] text-slate-400">
               {events.map((e) => (
                 <li key={e.event_id} className="truncate" title={JSON.stringify(e.payload)}>
