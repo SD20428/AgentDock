@@ -1,4 +1,5 @@
-import type { SessionCategory, SessionSnapshot, SessionState } from "../types";
+import type { SessionCategory, SessionNotes, SessionSnapshot, SessionState } from "../types";
+import { attentionOf } from "./attention";
 
 export const CATEGORY_LABEL: Record<SessionCategory, string> = {
   terminal: "일반 터미널",
@@ -28,21 +29,53 @@ export function statusGroup(s: Pick<SessionSnapshot, "state" | "live">): Exclude
   return "other";
 }
 
+export type PeriodFilter = "all" | "24h" | "7d" | "30d";
+export const PERIOD_LABEL: Record<PeriodFilter, string> = { all: "전체 기간", "24h": "최근 24시간", "7d": "최근 7일", "30d": "최근 30일" };
+const PERIOD_MS: Record<PeriodFilter, number> = { all: Infinity, "24h": 864e5, "7d": 7 * 864e5, "30d": 30 * 864e5 };
+
 export interface SessionFilter {
   category: SessionCategory | "all";
   status: StatusFilter;
   /** "" = all projects, "none" = sessions without a project. */
   project: string;
+  /** Only sessions that need attention (approval / input / failed / check). */
+  attention: boolean;
+  period: PeriodFilter;
+  /** Name, command, folder, last activity, notes (goal, memo, criteria, tags). */
+  text: string;
+  /** Archived sessions are hidden unless this is set. */
+  archived: boolean;
 }
 
-export const ALL_FILTER: SessionFilter = { category: "all", status: "all", project: "" };
+export const ALL_FILTER: SessionFilter = { category: "all", status: "all", project: "", attention: false, period: "all", text: "", archived: false };
+
+/** Data the filter needs besides the snapshot. */
+export interface FilterContext {
+  notes: Record<string, SessionNotes>;
+  now: number;
+  stallSecs: number;
+}
+export const EMPTY_CONTEXT: FilterContext = { notes: {}, now: 0, stallSecs: 900 };
+
+function textOf(s: SessionSnapshot, n: SessionNotes | undefined): string {
+  return [s.name, s.command, s.cwd, s.last_activity, s.state_reason, n?.goal, n?.memo, n?.success_criteria, n?.verify_command, ...(n?.tags ?? []).map((t) => `#${t}`)]
+    .filter(Boolean)
+    .join("\n")
+    .toLowerCase();
+}
 
 /** Category of a snapshot; older snapshots without one count as uncategorized. */
 export function categoryOf(s: Pick<SessionSnapshot, "category">): SessionCategory {
   return s.category && s.category in CATEGORY_LABEL ? s.category : "uncategorized";
 }
 
-export function matches(s: SessionSnapshot, f: SessionFilter): boolean {
+export function matches(s: SessionSnapshot, f: SessionFilter, ctx: FilterContext = EMPTY_CONTEXT): boolean {
+  const n = ctx.notes[s.id];
+  if (!f.archived && n?.archived) return false;
+  if (f.attention && !attentionOf(s, ctx.now, ctx.stallSecs)) return false;
+  if (f.period !== "all" && ctx.now - Date.parse(s.started_at ?? s.created_at) > PERIOD_MS[f.period]) return false;
+  const q = f.text.trim().toLowerCase();
+  if (q && !q.split(/\s+/).every((w) => textOf(s, n).includes(w))) return false;
   if (f.category !== "all" && categoryOf(s) !== f.category) return false;
   if (f.status !== "all" && statusGroup(s) !== f.status) return false;
   if (f.project === "none" && s.project_id) return false;
@@ -50,13 +83,13 @@ export function matches(s: SessionSnapshot, f: SessionFilter): boolean {
   return true;
 }
 
-export function filterSessions(list: SessionSnapshot[], f: SessionFilter): SessionSnapshot[] {
-  return list.filter((s) => matches(s, f));
+export function filterSessions(list: SessionSnapshot[], f: SessionFilter, ctx: FilterContext = EMPTY_CONTEXT): SessionSnapshot[] {
+  return list.filter((s) => matches(s, f, ctx));
 }
 
 /** Per-category counts under the status/project part of the filter. */
-export function categoryCounts(list: SessionSnapshot[], f: SessionFilter): Record<SessionCategory | "all", number> {
-  const base = list.filter((s) => matches(s, { ...f, category: "all" }));
+export function categoryCounts(list: SessionSnapshot[], f: SessionFilter, ctx: FilterContext = EMPTY_CONTEXT): Record<SessionCategory | "all", number> {
+  const base = list.filter((s) => matches(s, { ...f, category: "all" }, ctx));
   const out = { all: base.length, terminal: 0, ai: 0, training: 0, uncategorized: 0 };
   for (const s of base) out[categoryOf(s)]++;
   return out;
@@ -76,11 +109,12 @@ export function selectionAfterFilter(visible: SessionSnapshot[], selected: strin
  * page): a session must never be hidden by the filter, so a filter that
  * hides it is reset.
  */
-export function filterForSelection(list: SessionSnapshot[], f: SessionFilter, selected: string | null): SessionFilter {
+export function filterForSelection(list: SessionSnapshot[], f: SessionFilter, selected: string | null, ctx: FilterContext = EMPTY_CONTEXT): SessionFilter {
   if (!selected) return f;
   const s = list.find((x) => x.id === selected);
-  if (!s || matches(s, f)) return f;
-  return ALL_FILTER;
+  if (!s || matches(s, f, ctx)) return f;
+  // Show it: drop the filter, and include archived sessions if it is archived.
+  return { ...ALL_FILTER, archived: !!ctx.notes[s.id]?.archived };
 }
 
 /**

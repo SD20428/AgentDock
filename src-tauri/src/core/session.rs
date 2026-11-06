@@ -29,6 +29,7 @@ use crate::core::event::{
     now_rfc3339, parse_timestamp, sources, types, AgentDockEvent, Confidence,
 };
 use crate::core::event_bus::{BusMessage, EventBus};
+use crate::core::logbook::PairWindow;
 use crate::core::logbook::{LogBook, LogLine};
 use crate::core::meta::{
     self, MetaTarget, MetricPoint, OrphanStop, PlanInfo, SubagentInfo, TrainingInfo,
@@ -40,6 +41,7 @@ use crate::core::state::{
 };
 use crate::security::{mask_json, mask_secrets, strip_ansi};
 use crate::storage::StorageManager;
+use crate::workspace::git::{self, GitBaseline};
 
 /// Default in-memory scrollback kept per session (bytes).
 pub const DEFAULT_OUTPUT_BUFFER: usize = 512 * 1024;
@@ -288,6 +290,14 @@ pub struct SessionSnapshot {
     /// "auto" (derived) or "user" (chosen by the user, kept as is).
     #[serde(default)]
     pub category_source: String,
+    /// When AgentDock last *received* an event for this session (the event's
+    /// own time is `last_event_at`; process output time is `last_output_at`).
+    #[serde(default)]
+    pub last_received_at: Option<String>,
+    /// Git state of the working folder when the session started (read-only
+    /// reference for result review). None: not a Git work tree / not captured.
+    #[serde(default)]
+    pub git_baseline: Option<GitBaseline>,
 }
 
 pub type OutputSink = Box<dyn Fn(String) -> bool + Send + Sync>;
@@ -495,6 +505,9 @@ struct Entry {
     tail: Mutex<FileTail>,
     /// Line log for the Training view (process output + followed file).
     log: Mutex<LogBook>,
+    /// Structured records seen from process output vs the followed file: the
+    /// same record arriving from both is parsed once (not counted twice).
+    records: Mutex<PairWindow>,
     metrics: Mutex<Vec<MetricPoint>>,
     dirty: AtomicBool,
     idle: AtomicBool,
@@ -525,6 +538,7 @@ impl Entry {
             file_adapter,
             tail: Mutex::new(FileTail::default()),
             log: Mutex::new(LogBook::default()),
+            records: Mutex::new(PairWindow::default()),
             metrics: Mutex::new(Vec::new()),
             dirty: AtomicBool::new(false),
             idle: AtomicBool::new(false),
@@ -784,7 +798,7 @@ impl SessionManager {
             _ => ev.source.clone(),
         };
         let from_storage = stored.is_some();
-        let snap = stored.unwrap_or_else(|| {
+        let mut snap = stored.unwrap_or_else(|| {
             let dir_name = cwd.as_deref().and_then(|c| {
                 c.replace('\\', "/")
                     .trim_end_matches('/')
@@ -846,8 +860,17 @@ impl SessionManager {
                 orphan_subagent_stops: vec![],
                 category: String::new(),
                 category_source: String::new(),
+                last_received_at: None,
+                git_baseline: None,
             }
         });
+        if !from_storage && snap.git_baseline.is_none() {
+            // Observed: the first event is the earliest point AgentDock can see.
+            snap.git_baseline = snap
+                .cwd
+                .as_deref()
+                .and_then(|c| git::baseline(std::path::Path::new(c)));
+        }
         {
             let mut eng = self.inner.engine.lock().unwrap();
             if eng.get(&ev.session_id).is_none() {
@@ -1023,6 +1046,7 @@ impl SessionManager {
             let mut m = e.meta.lock().unwrap();
             let mut hist = e.metrics.lock().unwrap();
             let m = &mut *m;
+            m.last_received_at = Some(now_rfc3339());
             meta::apply(
                 MetaTarget {
                     agent: &mut m.agent,
@@ -1197,12 +1221,22 @@ impl SessionManager {
             orphan_subagent_stops: vec![],
             category: String::new(),
             category_source: String::new(),
+            last_received_at: None,
+            git_baseline: None,
         };
         if let Some(c) = user_category {
             snap.category = c.into();
             snap.category_source = category::SOURCE_USER.into();
         }
         category::apply(&mut snap);
+        // Reference point for result review, taken before the process starts.
+        // WSL folders are not reachable as host paths here.
+        if !matches!(spec.shell, ShellKind::Wsl { .. }) {
+            snap.git_baseline = snap
+                .cwd
+                .as_deref()
+                .and_then(|c| git::baseline(std::path::Path::new(c)));
+        }
         let max = self.inner.settings.read().unwrap().output_buffer_bytes;
         // CSV and TensorBoard logs are read from the file only; stdout stays a
         // plain terminal stream. JSONL is parsed from both (non-JSON lines are ignored).
@@ -1551,6 +1585,10 @@ impl SessionManager {
             }
             lines
         };
+        let lines = {
+            let mut pw = live.records.lock().unwrap();
+            lines.into_iter().filter(|l| pw.accept(false, l)).collect()
+        };
         if let Some(a) = file_adapter {
             self.feed_lines_with(id, live, a, lines);
         }
@@ -1638,6 +1676,13 @@ impl SessionManager {
                 self.on_transition(&tr);
             }
         }
+        let adapter_lines = {
+            let mut pw = live.records.lock().unwrap();
+            adapter_lines
+                .into_iter()
+                .filter(|l| pw.accept(true, l))
+                .collect()
+        };
         self.feed_lines(id, live, adapter_lines);
     }
 

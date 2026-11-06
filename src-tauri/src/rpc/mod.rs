@@ -21,6 +21,7 @@ use serde_json::{json, Value};
 use crate::adapters::{adapter_catalog, claude, claude_install, shell::available_shells};
 use crate::assets::{scan_sources, AssetInput, AssetLibrary};
 use crate::core::event::AgentDockEvent;
+use crate::core::review::{self, SessionNotes};
 use crate::core::session::SessionSpec;
 use crate::core::state::ApplyOutcome;
 use crate::core::{AppCore, AppSettings};
@@ -159,6 +160,83 @@ pub fn dispatch(
             let after = p.get("after").and_then(Value::as_u64).unwrap_or(0);
             let limit = p.get("limit").and_then(Value::as_u64).unwrap_or(2000) as usize;
             to_value(s.session_log(&p_str(p, "id")?, after, limit))
+        }
+        "get_session_notes" => to_value(
+            core.storage
+                .get_notes(&p_str(p, "id")?)
+                .map_err(|e| e.to_string())?
+                .unwrap_or_default(),
+        ),
+        "set_session_notes" => {
+            let id = p_str(p, "id")?;
+            if s.snapshot(&id).is_none()
+                && core
+                    .storage
+                    .get_session(&id)
+                    .map_err(|e| e.to_string())?
+                    .is_none()
+            {
+                return Err(format!("session not found: {id}"));
+            }
+            let notes: SessionNotes =
+                serde_json::from_value(p.get("notes").cloned().unwrap_or(Value::Null))
+                    .map_err(|e| format!("invalid notes: {e}"))?;
+            let notes = notes.validated()?;
+            core.storage
+                .put_notes(&id, &notes)
+                .map_err(|e| e.to_string())?;
+            to_value(notes)
+        }
+        "list_session_notes" => to_value(
+            core.storage
+                .all_notes()
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .collect::<std::collections::HashMap<_, _>>(),
+        ),
+        "session_review" => {
+            let id = p_str(p, "id")?;
+            let all = s.list_sessions();
+            let snap = all
+                .iter()
+                .find(|x| x.id == id)
+                .cloned()
+                .ok_or_else(|| format!("session not found: {id}"))?;
+            to_value(review::build(&core.storage, &snap, &all))
+        }
+        "session_file_diff" => {
+            // Read-only diff of one file in the session's own working folder.
+            let id = p_str(p, "id")?;
+            let snap = s
+                .list_sessions()
+                .into_iter()
+                .find(|x| x.id == id)
+                .ok_or_else(|| format!("session not found: {id}"))?;
+            let cwd = snap.cwd.ok_or("작업 폴더가 기록되지 않았습니다")?;
+            to_value(git::diff_file(Path::new(&cwd), &p_str(p, "path")?)?)
+        }
+        "event_evidence" => {
+            let ids: Vec<String> = p
+                .get("ids")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .take(200)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut out = Vec::new();
+            for id in ids {
+                if let Some((ev, received_at)) = core
+                    .storage
+                    .event_with_received(&id)
+                    .map_err(|e| e.to_string())?
+                {
+                    out.push(json!({"event": ev, "received_at": received_at}));
+                }
+            }
+            Ok(Value::Array(out))
         }
         "list_assets" => to_value(
             AssetLibrary::new(&core.storage)

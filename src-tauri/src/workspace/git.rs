@@ -253,8 +253,174 @@ pub fn changes(dir: &Path, limit: usize) -> Result<GitChanges, String> {
     if !dir.is_dir() {
         return Err(format!("폴더가 존재하지 않습니다: {}", dir.display()));
     }
-    let text = git(dir, &["status", "--porcelain=v1", "-b"])?;
+    // --no-optional-locks: a status query must not rewrite the index.
+    let text = git(
+        dir,
+        &["--no-optional-locks", "status", "--porcelain=v1", "-b"],
+    )?;
     Ok(parse_status(&text, limit.min(MAX_CHANGED_FILES)))
+}
+
+/// Working-tree state when a session started: the reference point for result
+/// review ("changed since the start" vs "already changed before").
+#[derive(Debug, Clone, Serialize, serde::Deserialize, PartialEq)]
+pub struct GitBaseline {
+    pub toplevel: String,
+    pub head: Option<String>,
+    pub branch: Option<String>,
+    /// Paths that already had uncommitted changes (incl. untracked) at the start.
+    pub dirty: Vec<String>,
+    /// More dirty files than recorded.
+    pub truncated: bool,
+    pub captured_at: String,
+}
+
+/// Capture a baseline for `dir` if it is inside a Git work tree (read-only).
+pub fn baseline(dir: &Path) -> Option<GitBaseline> {
+    if !dir.is_dir() {
+        return None;
+    }
+    let top = git(dir, &["rev-parse", "--show-toplevel"]).ok()?;
+    let top = top.trim().to_string();
+    let head = git(dir, &["rev-parse", "--verify", "-q", "HEAD"])
+        .ok()
+        .map(|h| h.trim().to_string())
+        .filter(|h| !h.is_empty());
+    let st = changes(Path::new(&top), MAX_CHANGED_FILES).ok()?;
+    Some(GitBaseline {
+        toplevel: top,
+        head,
+        branch: st.branch,
+        dirty: st.files.into_iter().map(|f| f.path).collect(),
+        truncated: st.truncated,
+        captured_at: crate::core::event::now_rfc3339(),
+    })
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct FileDiff {
+    pub path: String,
+    /// "diff" (tracked file vs HEAD), "untracked" (new file preview) or "none".
+    pub mode: String,
+    pub text: String,
+    pub truncated: bool,
+}
+
+const MAX_DIFF_BYTES: usize = 256 * 1024;
+
+/// Read-only diff of one file of the work tree at `dir` against HEAD
+/// (staged + unstaged). Untracked files get a content preview. Never writes
+/// to the repository (no index refresh, no checkout).
+pub fn diff_file(dir: &Path, rel: &str) -> Result<FileDiff, String> {
+    let rel = rel.trim().trim_matches('"');
+    if rel.is_empty()
+        || Path::new(rel).is_absolute()
+        || rel.split(['/', '\\']).any(|c| c == "..")
+        || rel.starts_with('-')
+    {
+        return Err(format!("허용되지 않는 경로입니다: {rel}"));
+    }
+    // Renames are shown as "old -> new" by porcelain v1.
+    let rel = rel.rsplit(" -> ").next().unwrap_or(rel);
+    let top = PathBuf::from(git(dir, &["rev-parse", "--show-toplevel"])?.trim());
+    let has_head = git(&top, &["rev-parse", "--verify", "-q", "HEAD"]).is_ok();
+    let tracked = git(
+        &top,
+        &[
+            "--no-optional-locks",
+            "ls-files",
+            "--error-unmatch",
+            "--",
+            rel,
+        ],
+    )
+    .is_ok();
+    let clip = |t: String| -> (String, bool) {
+        if t.len() > MAX_DIFF_BYTES {
+            let mut cut = MAX_DIFF_BYTES;
+            while !t.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            (t[..cut].to_string(), true)
+        } else {
+            (t, false)
+        }
+    };
+    if tracked {
+        let args: Vec<&str> = if has_head {
+            vec![
+                "--no-optional-locks",
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "HEAD",
+                "--",
+                rel,
+            ]
+        } else {
+            vec![
+                "--no-optional-locks",
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "--cached",
+                "--",
+                rel,
+            ]
+        };
+        let (text, truncated) = clip(git(&top, &args)?);
+        return Ok(FileDiff {
+            path: rel.to_string(),
+            mode: if text.trim().is_empty() {
+                "none"
+            } else {
+                "diff"
+            }
+            .into(),
+            text,
+            truncated,
+        });
+    }
+    let full = top.join(rel);
+    if !full.is_file() {
+        return Ok(FileDiff {
+            path: rel.to_string(),
+            mode: "none".into(),
+            text: String::new(),
+            truncated: false,
+        });
+    }
+    let bytes = std::fs::read(&full).map_err(|e| e.to_string())?;
+    let text = match String::from_utf8(bytes) {
+        Ok(t) => t,
+        Err(_) => "(바이너리 파일 — 내용 미리보기 없음)".into(),
+    };
+    let (text, truncated) = clip(text);
+    Ok(FileDiff {
+        path: rel.to_string(),
+        mode: "untracked".into(),
+        text,
+        truncated,
+    })
+}
+
+/// Commits reachable from HEAD but not from `base` (oldest last), at most 50.
+pub fn commits_since(dir: &Path, base: &str) -> Result<Vec<String>, String> {
+    if base.is_empty() || !base.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("invalid base commit".into());
+    }
+    let out = git(
+        dir,
+        &[
+            "log",
+            "--oneline",
+            "--no-decorate",
+            "-n",
+            "50",
+            &format!("{base}..HEAD"),
+        ],
+    )?;
+    Ok(out.lines().map(str::to_string).collect())
 }
 
 fn valid_branch_name(repo: &Path, branch: &str) -> Result<(), String> {

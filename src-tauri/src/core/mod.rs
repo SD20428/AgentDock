@@ -9,6 +9,7 @@ pub mod meta;
 pub mod notify;
 pub mod process;
 pub mod resource;
+pub mod review;
 pub mod session;
 pub mod state;
 

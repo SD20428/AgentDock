@@ -9,7 +9,7 @@ const SUB_TONE: Record<string, string> = {
   COMPLETED: "bg-emerald-500/15 text-emerald-300",
   UNKNOWN: "bg-slate-500/20 text-slate-400",
 };
-const SUB_LABEL: Record<string, string> = { RUNNING: "실행 중", COMPLETED: "완료", UNKNOWN: "종료 미확인" };
+const SUB_LABEL: Record<string, string> = { RUNNING: "실행 중", COMPLETED: "종료 보고됨", UNKNOWN: "종료 미확인" };
 
 /** Sub-agents under their parent session (PRD FR-06). Only agents reported by events. */
 export function SubagentTree({ s }: { s: SessionSnapshot }) {
@@ -19,6 +19,9 @@ export function SubagentTree({ s }: { s: SessionSnapshot }) {
   }
   return (
     <ul className="space-y-1.5 border-l border-slate-700 pl-3" data-subagent-tree={s.id}>
+      <li className="text-[11px] text-slate-500">
+        부모: 이 세션 <span className="font-mono">{s.id.slice(0, 12)}</span> · 서브에이전트는 별도 프로세스 세션이 아니며 SubagentStart/Stop 이벤트로만 표시합니다
+      </li>
       {s.subagents.map((a) => {
         const end = a.ended_at ? Date.parse(a.ended_at) : now;
         return (
@@ -36,7 +39,10 @@ export function SubagentTree({ s }: { s: SessionSnapshot }) {
               </span>
               {a.tool_calls > 0 && <span className="text-slate-500">도구 {a.tool_calls}회</span>}
             </div>
-            {a.last_activity && <div className="truncate font-mono text-[11px] text-slate-400">{a.last_activity}</div>}
+            {a.task && <div className="truncate text-[11px] text-slate-300" title={a.task}>전달된 작업: {a.task}</div>}
+            {a.last_activity && <div className="truncate font-mono text-[11px] text-slate-400">마지막 활동: {a.last_activity}</div>}
+            {a.result_summary && <div className="truncate text-[11px] text-emerald-200/80" title={a.result_summary}>완료 요약: {a.result_summary}</div>}
+            {a.state === "UNKNOWN" && <div className="text-[11px] text-amber-300/80">부모 세션은 끝났지만 이 서브에이전트의 종료 이벤트가 없어 결과를 알 수 없습니다</div>}
           </li>
         );
       })}

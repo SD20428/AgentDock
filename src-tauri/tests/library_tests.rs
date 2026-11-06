@@ -115,7 +115,7 @@ fn v1_database_is_migrated_to_default_categories() {
         .unwrap();
     }
     let s = StorageManager::open(&db).unwrap();
-    assert_eq!(s.db_version().unwrap(), "2");
+    assert_eq!(s.db_version().unwrap(), "3");
     let cat = |id: &str| {
         let x = s.get_session(id).unwrap().unwrap();
         assert_eq!(x.category_source, "auto");
@@ -150,7 +150,7 @@ fn v1_database_is_migrated_to_default_categories() {
     // Re-opening does not migrate again.
     assert_eq!(
         StorageManager::open(&db).unwrap().db_version().unwrap(),
-        "2"
+        "3"
     );
 }
 

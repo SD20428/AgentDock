@@ -5,8 +5,12 @@ import type {
   AssetInput,
   AssetKind,
   ImportOutcome,
+  EventEvidence,
+  FileDiff,
   SessionCategory,
   SessionLogView,
+  SessionNotes,
+  SessionReview,
   SourceCandidate,
   AgentDockEvent,
   AppInfo,
@@ -51,6 +55,14 @@ export const api = {
   restartSession: (id: string) => rpc<SessionSnapshot>("restart_session", { id }),
   /** null = back to automatic. Metadata only; the process is untouched. */
   setSessionCategory: (id: string, category: SessionCategory | null) => rpc<SessionSnapshot>("set_session_category", { id, category }),
+  getSessionNotes: (id: string) => rpc<SessionNotes>("get_session_notes", { id }),
+  /** Stored only — a verification command is never executed. */
+  setSessionNotes: (id: string, notes: Partial<SessionNotes>) => rpc<SessionNotes>("set_session_notes", { id, notes }),
+  listSessionNotes: () => rpc<Record<string, SessionNotes>>("list_session_notes"),
+  sessionReview: (id: string) => rpc<SessionReview>("session_review", { id }),
+  /** Read-only diff of one file in the session's working folder. */
+  sessionFileDiff: (id: string, path: string) => rpc<FileDiff>("session_file_diff", { id, path }),
+  eventEvidence: (ids: string[]) => rpc<EventEvidence[]>("event_evidence", { ids }),
   sessionLog: (id: string, after: number, limit = 2000) => rpc<SessionLogView>("session_log", { id, after, limit }),
   listAssets: (query?: string, kind?: AssetKind | "") => rpc<AgentAsset[]>("list_assets", { query: query ?? null, kind: kind || null }),
   getAsset: (id: string) => rpc<AgentAsset>("get_asset", { id }),

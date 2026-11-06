@@ -85,6 +85,74 @@ export interface SessionSnapshot {
   category: SessionCategory;
   /** "auto" = derived from adapter/agent/I-O mode, "user" = chosen by the user. */
   category_source: "auto" | "user";
+  /** When AgentDock last received an event (event time itself: last_event_at). */
+  last_received_at: string | null;
+  git_baseline: GitBaseline | null;
+}
+
+export interface GitBaseline {
+  toplevel: string;
+  head: string | null;
+  branch: string | null;
+  dirty: string[];
+  truncated: boolean;
+  captured_at: string;
+}
+
+export interface SessionNotes {
+  goal: string;
+  success_criteria: string;
+  verify_command: string;
+  memo: string;
+  tags: string[];
+  archived: boolean;
+  updated_at: string;
+}
+
+export interface CommandRun {
+  event_id: string | null;
+  at: string | null;
+  source: string;
+  command: string;
+  truncated: boolean;
+  status: "pass" | "fail" | "unknown";
+  exit_code: number | null;
+  evidence: string;
+}
+
+export interface SessionReview {
+  session_id: string;
+  cwd: string | null;
+  state: SessionState;
+  live: boolean;
+  exit_code: number | null;
+  ended_at: string | null;
+  toplevel: string | null;
+  branch: string | null;
+  is_worktree: boolean | null;
+  git_error: string | null;
+  baseline: GitBaseline | null;
+  files: Array<{ status: string; path: string; attribution: "after_start" | "before_start" | "unknown" | "no_baseline"; reported_by_session: boolean }>;
+  files_truncated: boolean;
+  commits_since_start: string[];
+  shared_sessions: Array<{ id: string; name: string; live: boolean }>;
+  file_events: Array<{ event_id: string; at: string; path: string; kind: string; source: string }>;
+  commands: CommandRun[];
+  collects_commands: boolean;
+  verification: { command: string | null; status: "pass" | "fail" | "not_run" | "unknown" | "not_set"; reason: string; matched: CommandRun | null };
+  notes: SessionNotes;
+}
+
+export interface FileDiff {
+  path: string;
+  mode: "diff" | "untracked" | "none";
+  text: string;
+  truncated: boolean;
+}
+
+export interface EventEvidence {
+  event: AgentDockEvent;
+  received_at: string;
 }
 
 export type SessionCategory = "terminal" | "ai" | "training" | "uncategorized";
@@ -178,6 +246,10 @@ export interface SubagentInfo {
   state: "RUNNING" | "COMPLETED" | "UNKNOWN";
   last_activity: string | null;
   tool_calls: number;
+  /** Delegated task — only when the start event carried it. */
+  task?: string | null;
+  /** Completion summary — only when the stop event carried it. */
+  result_summary?: string | null;
 }
 
 export interface TrainingInfo {

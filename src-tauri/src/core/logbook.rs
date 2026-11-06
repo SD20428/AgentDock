@@ -8,8 +8,9 @@
 //!   represented by their parsed scalars (binary data is never shown as text).
 //! * Carriage-return progress (tqdm style) keeps only the last state of a line;
 //!   the unfinished line is exposed separately as `partial`.
-//! * A line that already arrived from the other origin (process output vs log
-//!   file) within the recent window is not stored twice (`deduped` counts them).
+//! * A structured record (JSON object) that already arrived from the other
+//!   origin (process output vs log file) within the recent window is not
+//!   stored twice (`deduped` counts them). Plain text lines are never dropped.
 //! * Bounded by line count and bytes; evicted lines are counted (`dropped`), so
 //!   a viewer can tell it missed something.
 //! * Lives in memory with the session. Nothing here is persisted (raw output is
@@ -46,6 +47,53 @@ enum Origin {
     File,
 }
 
+/// Pairs identical *structured records* (JSON objects, CSV rows) arriving from
+/// the two origins of one session — process output and the followed log file
+/// (e.g. a script that prints a record and also appends it to its log, or
+/// `tee`). Each record from one origin cancels at most one pending identical
+/// record from the other origin within a recent window. Records repeated
+/// within the same origin and plain text lines are never removed.
+#[derive(Default)]
+pub struct PairWindow {
+    process: VecDeque<String>,
+    file: VecDeque<String>,
+    pub paired: u64,
+}
+
+impl PairWindow {
+    /// `from_process` = the line comes from process output (else from the file).
+    /// Returns false when the line is the counterpart of a record already
+    /// accepted from the other origin.
+    pub fn accept(&mut self, from_process: bool, line: &str) -> bool {
+        let key = line.trim();
+        if !is_record(key) {
+            return true;
+        }
+        let (mine, other) = if from_process {
+            (&mut self.process, &mut self.file)
+        } else {
+            (&mut self.file, &mut self.process)
+        };
+        if let Some(pos) = other.iter().position(|t| t == key) {
+            other.remove(pos);
+            self.paired += 1;
+            return false;
+        }
+        mine.push_back(key.to_string());
+        if mine.len() > DEDUP_WINDOW {
+            mine.pop_front();
+        }
+        true
+    }
+}
+
+/// A structured record: a JSON object line. (CSV rows only come from files.)
+fn is_record(t: &str) -> bool {
+    t.starts_with('{')
+        && t.ends_with('}')
+        && serde_json::from_str::<Value>(t).is_ok_and(|v| v.is_object())
+}
+
 #[derive(Default)]
 pub struct LogBook {
     lines: VecDeque<LogLine>,
@@ -56,8 +104,7 @@ pub struct LogBook {
     /// Unfinished line per process stream (terminal/stdout, stderr).
     partial_out: String,
     partial_err: String,
-    recent_process: VecDeque<String>,
-    recent_file: VecDeque<String>,
+    pairs: PairWindow,
     csv_header: Option<Vec<String>>,
 }
 
@@ -171,10 +218,6 @@ impl LogBook {
                     let mut fields = Value::Object(m);
                     mask_json(&mut fields);
                     let text = mask_secrets(line);
-                    if self.is_dup(Origin::File, &text) {
-                        return;
-                    }
-                    self.remember(Origin::File, &text);
                     self.add("file", "csv", text, Some(fields));
                 }
             }
@@ -217,11 +260,13 @@ impl LogBook {
         if line.trim().is_empty() {
             return;
         }
-        let text = mask_secrets(&clip(line));
-        if self.is_dup(origin, &text) {
+        // Only structured records seen from both origins are paired; plain
+        // text is never removed for being identical to another line.
+        if !self.pairs.accept(origin == Origin::Process, line) {
+            self.deduped += 1;
             return;
         }
-        self.remember(origin, &text);
+        let text = mask_secrets(&clip(line));
         let trimmed = line.trim();
         let parsed = (trimmed.starts_with('{') && trimmed.ends_with('}'))
             .then(|| serde_json::from_str::<Value>(trimmed).ok())
@@ -235,31 +280,6 @@ impl LogBook {
                 self.add(source, "json", v.to_string(), Some(v));
             }
             None => self.add(source, "text", text, None),
-        }
-    }
-
-    fn is_dup(&mut self, origin: Origin, text: &str) -> bool {
-        let other = match origin {
-            Origin::Process => &mut self.recent_file,
-            Origin::File => &mut self.recent_process,
-        };
-        if let Some(pos) = other.iter().position(|t| t == text) {
-            // Each occurrence pairs with one line of the other origin.
-            other.remove(pos);
-            self.deduped += 1;
-            return true;
-        }
-        false
-    }
-
-    fn remember(&mut self, origin: Origin, text: &str) {
-        let q = match origin {
-            Origin::Process => &mut self.recent_process,
-            Origin::File => &mut self.recent_file,
-        };
-        q.push_back(text.to_string());
-        if q.len() > DEDUP_WINDOW {
-            q.pop_front();
         }
     }
 
@@ -397,6 +417,10 @@ mod tests {
         // A genuinely repeated line from the same origin is kept.
         b.push_stdout_line("{\"step\":2}");
         assert_eq!(b.since(0, 10).len(), 3);
+        // Identical plain text from both origins is kept (different log lines).
+        b.push_stdout_line("epoch done");
+        b.push_file_line("epoch done", false);
+        assert_eq!(b.since(0, 10).len(), 5);
     }
 
     #[test]

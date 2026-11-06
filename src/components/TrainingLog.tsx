@@ -197,8 +197,8 @@ export function TrainingLog({ s }: { s: SessionSnapshot }) {
             {SOURCE_LABEL[src]}
           </button>
         ))}
-        <span className="text-slate-500">
-          {visible.length.toLocaleString()} / {buf.lines.length.toLocaleString()}줄
+        <span className="text-slate-500" title="검색은 이 화면에 불러온 줄(최대 5000줄)만 대상으로 합니다. 전체 기록 검색이 아닙니다.">
+          {query || hidden.size ? `${visible.length.toLocaleString()}줄 일치 / ` : ""}불러온 {buf.lines.length.toLocaleString()}줄 (검색 범위: 불러온 줄만)
         </span>
         <div className="ml-auto flex items-center gap-2">
           {copied && <span className="text-emerald-300">{copied}</span>}

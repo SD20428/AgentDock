@@ -147,7 +147,17 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_assets_source ON agent_assets(source_key) 
 CREATE INDEX IF NOT EXISTS idx_assets_name ON agent_assets(name);
 "#;
 
-pub const DB_VERSION: &str = "2";
+/// v3: user-written session notes (goal, success criteria, verification
+/// command, memo, tags, archived). Kept apart from the collected snapshot.
+const MIGRATION_V3: &str = r#"
+CREATE TABLE IF NOT EXISTS session_notes (
+    session_id TEXT PRIMARY KEY,
+    data TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+"#;
+
+pub const DB_VERSION: &str = "3";
 
 impl StorageManager {
     pub fn open(path: &Path) -> Result<Self> {
@@ -175,8 +185,16 @@ impl StorageManager {
             [],
             |r| r.get(0),
         )?;
-        if version.parse::<u32>().unwrap_or(1) < 2 {
+        let v = version.parse::<u32>().unwrap_or(1);
+        if v < 2 {
             Self::migrate_v2(&mut conn)?;
+        }
+        if v < 3 {
+            conn.execute_batch(MIGRATION_V3)?;
+            conn.execute(
+                "UPDATE schema_meta SET value = ?1 WHERE key = 'db_version'",
+                params![DB_VERSION],
+            )?;
         }
         Ok(Self {
             conn: Mutex::new(conn),
@@ -207,11 +225,56 @@ impl StorageManager {
             )?;
         }
         tx.execute(
-            "UPDATE schema_meta SET value = ?1 WHERE key = 'db_version'",
-            params![DB_VERSION],
+            "UPDATE schema_meta SET value = '2' WHERE key = 'db_version'",
+            [],
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn get_notes(&self, session_id: &str) -> Result<Option<crate::core::review::SessionNotes>> {
+        let c = self.conn.lock().unwrap();
+        let data: Option<String> = c
+            .query_row(
+                "SELECT data FROM session_notes WHERE session_id = ?1",
+                params![session_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(data.and_then(|d| serde_json::from_str(&d).ok()))
+    }
+
+    pub fn put_notes(&self, session_id: &str, n: &crate::core::review::SessionNotes) -> Result<()> {
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "INSERT INTO session_notes(session_id, data, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(session_id) DO UPDATE SET data=excluded.data, updated_at=excluded.updated_at",
+            params![session_id, serde_json::to_string(n)?, n.updated_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn all_notes(&self) -> Result<Vec<(String, crate::core::review::SessionNotes)>> {
+        let c = self.conn.lock().unwrap();
+        let mut stmt = c.prepare("SELECT session_id, data FROM session_notes")?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(id, d)| serde_json::from_str(&d).ok().map(|n| (id, n)))
+            .collect())
+    }
+
+    /// The stored event plus when AgentDock received it.
+    pub fn event_with_received(&self, event_id: &str) -> Result<Option<(AgentDockEvent, String)>> {
+        let c = self.conn.lock().unwrap();
+        Ok(c.query_row(
+            "SELECT event_id, schema_version, timestamp, host_id, project_id, session_id, parent_session_id, source, event_type, confidence, payload, received_at FROM events WHERE event_id = ?1",
+            params![event_id],
+            |r| Ok((Self::row_to_event(r)?, r.get::<_, String>(11)?)),
+        )
+        .optional()?)
     }
 
     /// Agent library: insert or replace one asset (full JSON in `data`).
@@ -428,6 +491,10 @@ impl StorageManager {
     pub fn delete_session(&self, id: &str) -> Result<()> {
         let c = self.conn.lock().unwrap();
         c.execute("DELETE FROM sessions WHERE id = ?1", params![id])?;
+        c.execute(
+            "DELETE FROM session_notes WHERE session_id = ?1",
+            params![id],
+        )?;
         c.execute(
             "DELETE FROM output_tails WHERE session_id = ?1",
             params![id],

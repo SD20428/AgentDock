@@ -377,15 +377,25 @@ impl StateEngine {
                     .unwrap_or("session failed")
                     .to_string(),
             )),
+            // The reported reason / message (e.g. the permission question) is
+            // the evidence shown to the user; the fixed text is the fallback.
             types::SESSION_WAITING_INPUT => Some((
                 SessionState::WaitingInput,
                 conf,
-                "waiting for user input".into(),
+                ev.payload_str("reason")
+                    .or_else(|| ev.payload_str("message"))
+                    .filter(|m| !m.trim().is_empty())
+                    .unwrap_or("waiting for user input")
+                    .into(),
             )),
             types::SESSION_WAITING_APPROVAL => Some((
                 SessionState::WaitingApproval,
                 conf,
-                "waiting for user approval".into(),
+                ev.payload_str("message")
+                    .or_else(|| ev.payload_str("reason"))
+                    .filter(|m| !m.trim().is_empty())
+                    .unwrap_or("waiting for user approval")
+                    .into(),
             )),
             types::MONITOR_DISCONNECTED => Some((
                 SessionState::Disconnected,

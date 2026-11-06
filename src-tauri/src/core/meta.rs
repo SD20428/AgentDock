@@ -18,6 +18,13 @@ pub struct SubagentInfo {
     pub state: String,
     pub last_activity: Option<String>,
     pub tool_calls: u64,
+    /// Task handed to the sub-agent — only when the start event carried it.
+    #[serde(default)]
+    pub task: Option<String>,
+    /// Completion summary — only when the stop event carried it. Never
+    /// derived from the parent's end.
+    #[serde(default)]
+    pub result_summary: Option<String>,
 }
 
 /// A sub-agent stop received before its start (out-of-order delivery). Kept so
@@ -26,6 +33,8 @@ pub struct SubagentInfo {
 pub struct OrphanStop {
     pub agent_id: String,
     pub at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_summary: Option<String>,
 }
 
 /// Bound for remembered stops without a start.
@@ -152,8 +161,10 @@ pub fn apply(
                     .get("agent_type")
                     .and_then(Value::as_str)
                     .map(str::to_string);
+                let task = p.get("task").and_then(Value::as_str).map(str::to_string);
                 if let Some(s) = m.subagents.iter_mut().find(|s| s.agent_id == id) {
                     s.agent_type = s.agent_type.take().or(ty.clone());
+                    s.task = s.task.take().or(task);
                 } else {
                     // Stop already received (stop-before-start): finished, not running.
                     let stop = m
@@ -161,6 +172,7 @@ pub fn apply(
                         .iter()
                         .position(|o| o.agent_id == id)
                         .map(|i| m.orphan_stops.remove(i));
+                    let stop_summary = stop.as_ref().and_then(|o| o.result_summary.clone());
                     let (state, ended_at) = match stop {
                         Some(o) => ("COMPLETED", Some(o.at)),
                         None if session_ended => ("UNKNOWN", None),
@@ -174,6 +186,8 @@ pub fn apply(
                         state: state.into(),
                         last_activity: None,
                         tool_calls: 0,
+                        task,
+                        result_summary: stop_summary,
                     });
                 }
                 if latest {
@@ -183,15 +197,23 @@ pub fn apply(
         }
         types::AGENT_SUBAGENT_STOPPED => {
             if let Some(id) = sub_id {
+                let result = p
+                    .get("result_summary")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
                 if let Some(s) = m.subagents.iter_mut().find(|s| s.agent_id == id) {
                     s.ended_at = Some(ev.timestamp.clone());
                     s.state = "COMPLETED".into();
+                    if result.is_some() {
+                        s.result_summary = result;
+                    }
                 } else if !m.orphan_stops.iter().any(|o| o.agent_id == id) {
                     // A stop without a recorded start is not turned into a sub-agent,
                     // only remembered (bounded) in case its start arrives late.
                     m.orphan_stops.push(OrphanStop {
                         agent_id: id,
                         at: ev.timestamp.clone(),
+                        result_summary: result,
                     });
                     if m.orphan_stops.len() > MAX_ORPHAN_STOPS {
                         m.orphan_stops.remove(0);

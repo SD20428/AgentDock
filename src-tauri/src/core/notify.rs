@@ -207,9 +207,16 @@ impl NotificationManager {
             SessionState::WaitingInput
                 if matches!(tr.from, SessionState::Running | SessionState::Idle) =>
             {
+                // "Stop" hook: the turn finished and the agent waits for the
+                // next prompt — a completion, not a question asked mid-task.
+                let title = if tr.reason.contains("응답 완료") {
+                    "응답 완료 — 다음 입력 대기"
+                } else {
+                    "입력 대기"
+                };
                 self.emit(
                     "waiting_input",
-                    "입력 대기".into(),
+                    title.into(),
                     format!("{who} — {}", tr.reason),
                     sid,
                 );

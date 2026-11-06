@@ -56,6 +56,28 @@ pub fn tool_summary(tool: &str, input: Option<&Value>) -> String {
     }
 }
 
+/// Fields kept for result review: the full (masked, bounded) shell command of a
+/// Bash call and the files an editing tool touched. Only what the hook carries.
+fn tool_details(tool: &str, input: Option<&Value>, out: &mut Map<String, Value>) {
+    let Some(input) = input.and_then(Value::as_object) else {
+        return;
+    };
+    let get = |k: &str| input.get(k).and_then(Value::as_str);
+    if tool == "Bash" {
+        if let Some(c) = get("command") {
+            out.insert("command".into(), json!(clip(c, 1000)));
+        }
+    }
+    if matches!(tool, "Edit" | "Write" | "MultiEdit" | "NotebookEdit") {
+        if let Some(f) = get("file_path").or_else(|| get("notebook_path")) {
+            out.insert(
+                "files".into(),
+                json!([{"path": f, "kind": if tool == "Write" { "write" } else { "edit" }}]),
+            );
+        }
+    }
+}
+
 fn s<'a>(p: &'a Map<String, Value>, k: &str) -> Option<&'a str> {
     p.get(k).and_then(Value::as_str)
 }
@@ -127,23 +149,22 @@ pub fn parse_hook(payload: &Value, host_id: &str) -> Result<Vec<AgentDockEvent>,
             ));
         }
         "PreToolUse" => {
-            out.push(base(
-                types::AGENT_TOOL_STARTED,
-                json!({"tool_name": tool, "summary": tool_summary(tool, p.get("tool_input")), "tool_use_id": p.get("tool_use_id")}),
-            ));
+            let mut payload = json!({"tool_name": tool, "summary": tool_summary(tool, p.get("tool_input")), "tool_use_id": p.get("tool_use_id")});
+            tool_details(tool, p.get("tool_input"), payload.as_object_mut().unwrap());
+            out.push(base(types::AGENT_TOOL_STARTED, payload));
         }
         "PostToolUse" => {
-            out.push(base(
-                types::AGENT_TOOL_COMPLETED,
-                json!({"tool_name": tool, "summary": tool_summary(tool, p.get("tool_input")), "success": true, "tool_use_id": p.get("tool_use_id")}),
-            ));
+            // `success` = Claude Code reported no tool error (its own report,
+            // not an independent check of the command's result).
+            let mut payload = json!({"tool_name": tool, "summary": tool_summary(tool, p.get("tool_input")), "success": true, "result_source": "claude_hook", "tool_use_id": p.get("tool_use_id")});
+            tool_details(tool, p.get("tool_input"), payload.as_object_mut().unwrap());
+            out.push(base(types::AGENT_TOOL_COMPLETED, payload));
         }
         "PostToolUseFailure" => {
             let err = s(p, "error").map(|e| clip(e, 200));
-            out.push(base(
-                types::AGENT_TOOL_COMPLETED,
-                json!({"tool_name": tool, "summary": tool_summary(tool, p.get("tool_input")), "success": false, "error": err, "tool_use_id": p.get("tool_use_id")}),
-            ));
+            let mut payload = json!({"tool_name": tool, "summary": tool_summary(tool, p.get("tool_input")), "success": false, "result_source": "claude_hook", "error": err, "tool_use_id": p.get("tool_use_id")});
+            tool_details(tool, p.get("tool_input"), payload.as_object_mut().unwrap());
+            out.push(base(types::AGENT_TOOL_COMPLETED, payload));
         }
         "Notification" => {
             let msg = s(p, "message").unwrap_or("");
@@ -168,12 +189,22 @@ pub fn parse_hook(payload: &Value, host_id: &str) -> Result<Vec<AgentDockEvent>,
             ));
         }
         "SubagentStart" => {
-            let mut ev = base(types::AGENT_SUBAGENT_STARTED, json!({}));
+            // The delegated task, only when the hook carries one.
+            let task = ["prompt", "description", "task"]
+                .iter()
+                .find_map(|k| s(p, k))
+                .map(|t| clip(t, 300));
+            let mut ev = base(types::AGENT_SUBAGENT_STARTED, json!({"task": task}));
             ev.parent_session_id = Some(session.clone());
             out.push(ev);
         }
         "SubagentStop" => {
-            let mut ev = base(types::AGENT_SUBAGENT_STOPPED, json!({}));
+            // Completion summary only when the hook carries the final message.
+            let summary = s(p, "last_assistant_message").map(|t| clip(t, 400));
+            let mut ev = base(
+                types::AGENT_SUBAGENT_STOPPED,
+                json!({"result_summary": summary}),
+            );
             ev.parent_session_id = Some(session.clone());
             out.push(ev);
         }

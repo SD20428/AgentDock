@@ -117,15 +117,34 @@ impl IngestAdapter for CodexJsonlAdapter {
                             (None, Some(st)) => st != "failed",
                             _ => true,
                         };
+                        // Full command / touched files for result review.
+                        let command = item
+                            .get("command")
+                            .and_then(Value::as_str)
+                            .map(|c| clip(c, 1000));
+                        let files: Option<Vec<Value>> =
+                            item.get("changes").and_then(Value::as_array).map(|c| {
+                                c.iter()
+                                    .filter_map(|ch| {
+                                        let p = ch.get("path").and_then(Value::as_str)?;
+                                        let k = ch
+                                            .get("kind")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("update");
+                                        Some(json!({"path": p, "kind": k}))
+                                    })
+                                    .take(200)
+                                    .collect()
+                            });
                         if done {
                             vec![ev(
                                 types::AGENT_TOOL_COMPLETED,
-                                json!({"tool_name": ity, "summary": summary, "exit_code": exit, "success": success, "item_id": item.get("id")}),
+                                json!({"tool_name": ity, "summary": summary, "exit_code": exit, "success": success, "result_source": if exit.is_some() { "exit_code" } else { "status" }, "command": command, "files": files, "item_id": item.get("id")}),
                             )]
                         } else if kind == "item.started" {
                             vec![ev(
                                 types::AGENT_TOOL_STARTED,
-                                json!({"tool_name": ity, "summary": summary, "item_id": item.get("id")}),
+                                json!({"tool_name": ity, "summary": summary, "command": command, "item_id": item.get("id")}),
                             )]
                         } else {
                             vec![]
