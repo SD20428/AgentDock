@@ -54,6 +54,8 @@ const MAX_PENDING_LINE: usize = 1024 * 1024;
 /// Never stored in the scrollback: a replay would make the viewer answer an old
 /// query and type the answer into the shell.
 const DSR_QUERY: &str = "\x1b[6n";
+/// How long an attached viewer gets to answer a cursor query before the core does.
+const DSR_GRACE: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Error)]
 pub enum SessionError {
@@ -505,6 +507,9 @@ struct Entry {
     tail: Mutex<FileTail>,
     /// Line log for the Training view (process output + followed file).
     log: Mutex<LogBook>,
+    /// Cursor queries forwarded to a viewer and not yet answered (generation).
+    dsr_waiting: AtomicU64,
+    dsr_seq: AtomicU64,
     /// Structured records seen from process output vs the followed file: the
     /// same record arriving from both is parsed once (not counted twice).
     records: Mutex<PairWindow>,
@@ -538,6 +543,8 @@ impl Entry {
             file_adapter,
             tail: Mutex::new(FileTail::default()),
             log: Mutex::new(LogBook::default()),
+            dsr_waiting: AtomicU64::new(0),
+            dsr_seq: AtomicU64::new(0),
             records: Mutex::new(PairWindow::default()),
             metrics: Mutex::new(Vec::new()),
             dirty: AtomicBool::new(false),
@@ -1594,7 +1601,7 @@ impl SessionManager {
         }
     }
 
-    fn on_output(&self, id: &str, live: &Entry, msg: OutputMsg) {
+    fn on_output(&self, id: &str, live: &Arc<Entry>, msg: OutputMsg) {
         let OutputMsg { stream, data } = msg;
         live.total_bytes
             .fetch_add(data.len() as u64, Ordering::Relaxed);
@@ -1637,7 +1644,31 @@ impl SessionManager {
                     out.push_split(&stored, "");
                 } else {
                     // The viewer has the real screen state and answers itself.
+                    // If no answer arrives (a viewer that is not a terminal, or
+                    // one that is not processing output), the core answers
+                    // after a short grace period so the program never stalls.
                     out.push_split(&stored, &display);
+                    let gen = live.dsr_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                    live.dsr_waiting.store(gen, Ordering::Release);
+                    let weak = Arc::downgrade(live);
+                    let n = display.matches(DSR_QUERY).count();
+                    let _ = thread::Builder::new()
+                        .name("dsr-fallback".into())
+                        .spawn(move || {
+                            thread::sleep(DSR_GRACE);
+                            let Some(e) = weak.upgrade() else { return };
+                            if e.dsr_waiting
+                                .compare_exchange(gen, 0, Ordering::AcqRel, Ordering::Acquire)
+                                .is_ok()
+                            {
+                                if let Some(w) = e.writer.lock().unwrap().as_mut() {
+                                    for _ in 0..n {
+                                        let _ = w.write_all(b"\x1b[1;1R");
+                                    }
+                                    let _ = w.flush();
+                                }
+                            }
+                        });
                 }
             } else {
                 out.push(&display);
@@ -1806,6 +1837,10 @@ impl SessionManager {
             return Err(SessionError::InvalidRequest("input too large".into()));
         }
         let s = self.get(id)?;
+        if data.starts_with("\x1b[") && data.contains('R') {
+            // A cursor position report from the viewer: the query is answered.
+            s.dsr_waiting.store(0, Ordering::Release);
+        }
         let mut w = s.writer.lock().unwrap();
         let w = w.as_mut().ok_or(SessionError::NotRunning)?;
         w.write_all(data.as_bytes())

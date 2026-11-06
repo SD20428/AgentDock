@@ -334,3 +334,23 @@ fn spawn_failure_is_reported() {
     let err = h.mgr.create_session(sp).unwrap_err().to_string();
     assert!(err.contains("working directory does not exist"), "{err}");
 }
+
+#[test]
+fn viewer_that_does_not_answer_cursor_query_does_not_stall() {
+    // Regression (Windows CI t2b): a sink that is not a terminal never answers
+    // the cursor query; the core answers after a grace period.
+    let h = harness();
+    let id = interactive(&h.mgr, None);
+    let v = attach(&h.mgr, &id);
+    run(&h.mgr, &id, &v, "printf 'S%s\\n' 0", "S0");
+    h.mgr
+        .write_input(
+            &id,
+            "stty -echo raw; printf '\\033[6n'; ans=$(dd bs=1 count=6 2>/dev/null); stty sane; printf '%s=%s\\n' GOT \"$(printf %s \"$ans\" | tr -d '\\033')\"\r",
+        )
+        .unwrap();
+    let out = wait_text(&v.live, "GOT=");
+    assert!(out.contains("GOT=[1;1R"), "{out:?}");
+    h.mgr.stop(&id).unwrap();
+    wait_terminal(&h.mgr, &id, T);
+}
