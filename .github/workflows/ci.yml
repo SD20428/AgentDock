@@ -58,11 +58,12 @@ jobs:
       - name: Rust tests (gui feature, Windows-only integration tests with ConPTY)
         working-directory: src-tauri
         run: cargo test --no-fail-fast
-      # Full build: release exe plus NSIS (setup.exe) and MSI installers (G9).
-      - name: Release build with installers
+      # Release exe plus the NSIS installer (setup.exe, per-user, no admin) for G9.
+      # MSI is not built (per-machine install, not needed).
+      - name: Release build with NSIS installer
         if: always()
-        run: npx tauri build
-      - name: Keep the release exe and installers (for manual GUI / install checks on this commit)
+        run: npx tauri build --bundles nsis
+      - name: Keep the release exe and NSIS installer (for manual GUI / install checks on this commit)
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -70,6 +71,5 @@ jobs:
           path: |
             src-tauri/target/release/agentdock.exe
             src-tauri/target/release/bundle/nsis/*.exe
-            src-tauri/target/release/bundle/msi/*.msi
           if-no-files-found: warn
           retention-days: 14

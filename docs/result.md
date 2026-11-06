@@ -2,7 +2,7 @@
 
 - 작성일: 2026-11-06
 - 대상: 이번 작업 세션에서 실행한 **모든** 테스트와 결과 (Round 5 → Round 6 → 실제 도구 연동)
-- 기준 커밋: `5ef1baf`(Round 5 반영), `b463953`(Round 6 반영, 최신 push). `b463953` 이후의 미커밋 변경은 §9 참고
+- 기준 커밋: `5ef1baf`(Round 5 반영), `b463953`(Round 6), `e0a444d`(최신 GitHub Actions 실행, §12)
 - 표기: **PASS** 통과 · **FAIL** 실패 · **NOT RUN** 미실행 · **SKIP** 조건 미충족으로 건너뜀(통과로 집계되지만 실행된 것은 아님)
 
 ## 1. 한눈에 보기
@@ -12,17 +12,19 @@
 | Rust headless 전체 (로컬) | WSL2 Linux, rustc 1.99.1 | **PASS 94** (unit 68 + 통합 26, PyTorch 실제 테스트 포함) |
 | CI `b463953` linux-headless | GitHub `ubuntu-latest` | **PASS** Rust 92 · vitest 19/19 · `npm run build` · fmt · clippy `-D warnings` |
 | CI `b463953` windows-gui | GitHub `windows-2025-vs2026` | **PASS** vitest 19/19 · clippy · Rust **108** (Windows 전용 포함) · `tauri build --no-bundle` · exe artifact |
+| CI `e0a444d` 전체 | GitHub Actions run [42214861187](https://github.com/SD20428/AgentManageDock/actions/runs/42214861187) | **PASS** Linux Rust 94 · Windows Rust 110 · vitest 19/19 · fmt/clippy · Tauri release build · exe artifact (§12) |
 | CI `5ef1baf` windows-gui | 같음 | **FAIL** → 경로 별칭 결함 발견 및 수정 (§4) |
 | 프런트엔드 (로컬) | Node v22.11.0 | **PASS** vitest 19/19, `npm run build` |
 | 실제 Claude Code hooks | claude 2.1.319 | **PASS 28/28** (§7) |
 | 실제 Codex CLI | codex-cli 0.167.0 | **PASS 13/13** (§8) + 실제 출력 fixture 테스트 3개 PASS |
 | 실제 PyTorch `SummaryWriter` | torch 2.15.0+cpu, tensorboard 2.21.0 | **PASS** (§6.2) |
-| GUI E2E (실제 Windows 창, CI exe) | Windows 10.0.26200, WebView2 156, Node v26.13.0 | **37/43** — 실패 6건은 모두 환경 원인(Windows에 `py`·git 없음) (§11.2) |
+| GUI E2E (실제 Windows 창, CI exe) | Windows 10.0.26200, WebView2 156, Node v26.13.0 | 1차 37/43(실패 6건은 `py`·git이 없는 환경 원인, §11.2) → Python·Git 설치 후 **40/40 PASS** (§13) |
 | GUI 강제 종료 후 재실행 (G6) | 같음 | **PASS 6/6** (§11.3) |
 | GUI 2개 동시 시작 (G6) | 같음 | **PASS** — supervisor 1개, GUI 2개 모두 연결 (§11.4) |
 | 이벤트 → UI 표시 지연 (G14) | 같음, 부하 세션 5개 | **PASS** p95 16.6 ms (목표 ≤ 1000 ms) (§11.5) |
 | 메모리 (G14) | 같음 | 측정함: GUI 36–43 MB, WebView2 509–524 MB(WS), supervisor 28 MB (§11.6) |
-| 트레이, 토스트, 설치 패키지 | — | **NOT RUN** (§10) |
+| NSIS 설치 패키지 (G9) | CI run 42217360451 `setup.exe`, 사용자 범위 무인 설치 | **PASS 12/12** — 설치·실행·제거, 사용자 데이터 보존 (§14) |
+| 트레이, 토스트 | — | **NOT RUN** (§10) |
 
 ## 2. 실행 환경
 
@@ -247,7 +249,7 @@ Claude가 `sleep 25`를 백그라운드로 실행했기 때문에 재시작 후 
 - 파일 생성 요청에서 Codex는 `printf hi > created.txt` 셸 명령을 썼다. 그래서 `file_change` 항목이 생성되지 않았고 AgentDock도 표시하지 않았다(Codex 보고 내용과 일치). `file_change`는 apply_patch를 쓴 수정 요청에서 확인했다.
 - 세션 중 처음 쓰기 권한 실행 시도는 이 작업 세션의 권한 정책에 차단됐다. 사용자가 허용한 뒤 실행했다.
 
-## 9. 미커밋 변경 (`b463953` 이후)
+## 9. Round 6 추가 변경 (`b463953` 이후)
 
 | 파일 | 내용 |
 |---|---|
@@ -262,15 +264,21 @@ Claude가 `sleep 25`를 백그라운드로 실행했기 때문에 재시작 후 
 
 | 항목 (RELEASE_CHECKLIST) | 상태 | 이유 |
 |---|---|---|
-| G5 GUI E2E | 부분 | 37/43 (§11.2). TC-05 화면 경로와 프로젝트 git 정보는 Windows에 Python 런처·git이 없어 미확인 |
 | G7 트레이, G8 토스트 | NOT RUN | 실제 데스크톱에서 클릭하고 눈으로 확인해야 함 |
-| G9 설치 패키지 (NSIS/MSI) | NOT RUN | CI에 번들 빌드를 추가했지만(미커밋) 아직 실행 전. 이 PC에 설치하는 것은 사용자 확인 필요 |
+| G9 MSI | 제외 | 사용자 결정으로 MSI는 빌드하지 않음(컴퓨터 전체 설치, 관리자 권한 필요). NSIS만 검증 (§14) |
+| G9 새 Windows 사용자 계정에서 설치 | NOT RUN | 같은 사용자 계정에서 설치·제거만 검증 |
 | G10 대화형 Claude 승인 대기 | NOT RUN | `-p` 모드로는 만들 수 없음 (나머지 Claude 항목은 §7 PASS) |
 | G12 TF2 `tf.summary` | NOT RUN | TensorFlow 미설치 (PyTorch는 §6.2 PASS) |
 | G15 Windows AppData 권한, 외부 통신 확인 | NOT RUN | Windows 데스크톱 필요. Unix 권한과 마스킹은 테스트로 PASS |
 | 화면 결과 (R-01–R-04 UI 표시) | NOT RUN | 코어·RPC·실제 CLI 수준에서만 확인 |
 
-배포 판단: [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) 기준 **NO-GO**. G1–G4는 `b463953`에서 PASS(CI), G6·G14는 실제 Windows에서 PASS, G5는 부분 통과다. G7–G9, G15의 Windows 부분, 대화형 Claude 승인 대기, TF2가 남아 있다.
+배포 판단: [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) 기준 **NO-GO**. 현재 확인된 상태:
+- G1–G4: CI에서 PASS
+- G5: 실제 Windows에서 40/40 PASS
+- G6, G14: 실제 Windows에서 PASS
+- G9: NSIS PASS
+
+남은 것: G7 트레이, G8 토스트(사람이 직접 확인), G15의 Windows 부분, 대화형 Claude 승인 대기, TF2. 또한 G1–G15를 **같은 후보 커밋**에서 모두 확인해야 한다(지금은 `b463953`·`e0a444d`·`e9ed13e`에 나뉘어 있음).
 
 ## 11. 실제 Windows 데스크톱 테스트 (이 PC)
 
@@ -356,3 +364,76 @@ Claude가 `sleep 25`를 백그라운드로 실행했기 때문에 재시작 후 
 ### 11.7 정리
 
 테스트가 끝난 뒤 만든 GUI·supervisor 프로세스는 모두 종료했다(`agentdock` 프로세스 0개). 테스트 데이터와 스크린샷은 `C:\Users\09042\AgentDockE2E`에 남겨 두었다. 측정 스크립트 `scripts/perf-cdp.mjs`, `scripts/g6-cdp.mjs`는 저장소에 추가했다.
+
+## 12. 최신 GitHub Actions — 전체 PASS
+
+- 실행: [42214861187](https://github.com/SD20428/AgentManageDock/actions/runs/42214861187)
+- 트리거: `main` push · 커밋 `e0a444d55ab1cc2fbdc8d137766eab34fed20a2e`
+- 실행 시간: 약 22분 34초 · 전체 결과: **PASS**
+
+| 작업 | 실행 결과 |
+|---|---|
+| `linux-headless` | Rust **94 PASS** (unit 68 + integration 26), fmt, clippy `-D warnings`, vitest **19/19**, `npm run build` 모두 PASS |
+| `windows-gui` | Rust **110 PASS** (Windows 전용 세션/ConPTY 테스트 포함), vitest **19/19**, Clippy `-D warnings`, Tauri release build 모두 PASS |
+
+Windows 빌드 산출물 `agentdock.exe`는 run artifact로 업로드되었다(14일 보관). 이 워크플로는 exe를 빌드하지만 GUI를 직접 실행하지는 않으며, GUI E2E·트레이·토스트·설치 프로그램 검증은 §10–§11의 수동 검증 범위에 남는다.
+
+## 13. GUI E2E 재실행 — Windows에 Python·Git 설치 후 40/40 PASS
+
+§11.2에서 환경 문제로 실패한 6건을 확인하려고, 사용자 승인을 받아 Windows에 도구를 설치했다.
+
+| 도구 | 설치 | 처리 |
+|---|---|---|
+| Python 3.13.17 + Python Launcher(`py`) | `winget install Python.Python.3.13 --scope user` | **테스트 직후 삭제**(사용자 요청: 저장공간 확보). `winget uninstall`로 Python과 Launcher를 지우고 `%LOCALAPPDATA%\Programs\Python`, `%TEMP%\WinGet`도 삭제. 삭제 후 `py`는 없음, `python`은 설치 전부터 있던 Store 연결 파일 |
+| Git 2.56.0.windows.4 | `winget install Git.Git` (설치 프로그램이 관리자 권한을 요청함) | 유지(사용자 결정) |
+
+C: 여유 공간: 설치 전 137.0 GB → Python 삭제 후 136.6 GB(차이는 주로 Git).
+
+재실행 조건: 같은 CI exe(`b463953`), 새 데이터 폴더 `data-e2e2`, 저장소 사본을 Windows git으로 `git init`·commit해서 git 정보가 나오게 했다.
+
+| 체크 | 1차 (§11.2) | 재실행 |
+|---|---|---|
+| 프로젝트 git 정보 | FAIL (git 없음) | **PASS** — `{"branch":"main","changed_files":0,"is_linked_worktree":false}` |
+| TC-05 determinate 링(실제 %) | FAIL (`py` 없음) | **PASS** — 2%부터 표시 |
+| TC-05 50 epoch, 진행률 100%, loss 감소 | FAIL | **PASS** — `progress=1`, 지표 50개 |
+| TC-05 학습 차트 / 완료 대기 | FAIL (timeout) | PASS (timeout 없음) |
+| 나머지 (§11.2와 같은 항목) | PASS | PASS — Test 7 페이지 전환 160회, p95 39 ms, max 48 ms |
+| **합계** | 37/43 | **40/40** (대기 체크 3개는 시간 초과로 실패할 때만 집계되므로 전체 수가 줄어듦) |
+
+## 14. NSIS 설치 패키지 테스트 (G9) — PASS 12/12
+
+- 설치 파일: CI run [42217360451](https://github.com/SD20428/AgentManageDock/actions/runs/42217360451)(`e9ed13e`)의 `AgentDock_0.1.0_x64-setup.exe` (3.0 MB). 이 run도 전체 PASS(Linux Rust 94, Windows Rust 110, vitest 19/19, release 빌드 7분 18초)
+- 이 run은 MSI도 함께 빌드했지만 사용하지 않았고 받은 파일도 바로 지웠다. 이후 CI는 `npx tauri build --bundles nsis`로 MSI를 빌드하지 않는다.
+- 스크립트: `scripts/install-test.ps1`(설치·검사·제거), `scripts/install-smoke.mjs`(설치된 앱 동작 확인). 경로가 이 PC 기준으로 고정돼 있다.
+- 실행 권한: 관리자 권한 없음(사용자 범위 설치). 테스트 데이터는 `AGENTDOCK_DATA_DIR`로 분리했다.
+
+| # | 체크 | 결과 |
+|---|---|---|
+| 1 | 무인 설치(`setup.exe /S`) exit 0 | PASS |
+| 2 | 제거 정보 등록 (HKCU — 사용자 범위) | PASS — `AgentDock 0.1.0` |
+| 3 | 프로그램 설치 | PASS — `%LOCALAPPDATA%\AgentDock\agentdock.exe` (설치 크기 10.2 MB) |
+| 4 | 제거 프로그램 존재 | PASS |
+| 5 | 시작 메뉴 바로가기 | PASS — 바탕화면 바로가기는 만들지 않음 |
+| 6 | 설치된 앱 실행: 화면 렌더링, supervisor 연결, PowerShell 세션 COMPLETED (`installed-ok`) | PASS |
+| 7 | supervisor가 설치 경로의 exe로 실행됨 | PASS |
+| 8 | 무인 제거(`uninstall.exe /S`) exit 0 | PASS |
+| 9 | 프로그램 파일과 폴더 삭제 | PASS |
+| 10 | 제거 정보 레지스트리 삭제 | PASS |
+| 11 | 시작 메뉴 바로가기 삭제 | PASS |
+| 12 | 사용자 데이터 보존 (`agentdock.db` 유지) | PASS |
+
+관찰:
+- 제거 후에도 WebView2 프로필 `%LOCALAPPDATA%\dev.agentdock.app`이 남는다. Tauri NSIS 제거 프로그램의 "앱 데이터 삭제" 옵션이 무인 제거에서는 기본으로 꺼져 있기 때문으로 보인다. 사용자 데이터 보존 정책과는 맞지만, 완전 제거를 원하는 사용자를 위해 문서에 안내가 필요하다.
+- 테스트 전후 C: 여유 공간 차이 −2.5 MB(테스트 데이터·WebView2 캐시).
+- 끝난 뒤 `agentdock` 프로세스 0개.
+
+## 15. 정리 (테스트 파일 삭제)
+
+결과를 이 문서에 기록한 뒤, 사용자 요청에 따라 이 PC에 만든 테스트 파일을 삭제했다. 삭제 대상과 확보한 공간은 아래 표에 기록한다. 스크린샷(§11, §13)도 함께 삭제되므로 이 문서의 기록만 남는다.
+
+| 삭제 대상 | 만든 시점 | 크기 | 결과 |
+|---|---|---|---|
+| `C:\Users\09042\AgentDockE2E` (CI exe·설치 파일, 저장소 사본, 테스트 데이터 폴더 5개, 스크린샷) | 2026-11-06 21:12 (테스트 시작) | 36.3 MB | 삭제됨 |
+| `%LOCALAPPDATA%\dev.agentdock.app` (테스트 GUI가 만든 WebView2 프로필) | 2026-11-06 21:12 (테스트 GUI 첫 실행; 이전에는 없었음) | 68.7 MB | 삭제됨 |
+
+삭제 전 `agentdock` 프로세스 0개를 확인했다. 삭제 후 C: 여유 공간은 136.7 GB(98.4 MB 회수, 측정 오차 포함). Git은 사용자 결정에 따라 남겨 두었고, Python은 §13에서 이미 삭제했다.
