@@ -634,6 +634,8 @@ export interface Board {
   runtimes: RuntimeSupport[];
   manager_busy: boolean;
   git_root: string | null;
+  /** Older runs left out of this view (load with `full`). */
+  omitted_runs: number;
 }
 
 export interface CreateProjectInput {
@@ -916,6 +918,7 @@ export interface SupportState {
   diagnoses: Diagnosis[];
   actions: SupportAction[];
   runs: SupportRun[];
+  omitted_diagnoses: number;
 }
 
 export interface SupportAskInput {

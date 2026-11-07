@@ -57,7 +57,7 @@
 |---|---|
 | `GET /v1/hello` | 인증 없음. 앱·API 버전 |
 | `GET /v1/status` | 컴퓨터(이름·OS·버전·실행 중 세션·`server_time`), 내 기기 권한, 허용된 프로젝트 요약(관리 AI, 실행 중, 상태별 작업 수, 열린 질문, 승인 대기), `cursor` |
-| `GET /v1/projects/{id}` | 프로젝트 스냅샷: 설정·정책, 배치(관리 AI/작업자), 작업(`version.current_run_id`), 실행(AI 보고 `ai_report`와 AgentDock 수집 `collected` 분리, 질문), inbox, `cursor` |
+| `GET /v1/projects/{id}?full=1` | 프로젝트 스냅샷(기본: 작업당 최근 시도 5개·관리 AI 턴 30개와 실행 중인 실행, 생략 수 `omitted_runs`; `full=1`이면 전체): 설정·정책, 배치(관리 AI/작업자), 작업(`version.current_run_id`), 실행(AI 보고 `ai_report`와 AgentDock 수집 `collected` 분리, 질문), inbox, `cursor` |
 | `GET /v1/tasks/{id}` | 작업과 모든 실행 시도 |
 | `GET /v1/runs/{id}/log?limit=50&before=<ts>&tail=1` | 실행 세션 이벤트(마스킹, ≤100, `before`로 이전 구간), `tail=1`이면 출력 끝 4000자(보존되지 않았으면 `available:false`) |
 | `GET /v1/events?cursor=<c>&wait=25` | 변경 알림 long poll(최대 25초) |

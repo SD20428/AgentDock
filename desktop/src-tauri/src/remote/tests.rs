@@ -90,8 +90,8 @@ fn pairing_auth_scope_idempotency_and_state_versions() {
     assert_eq!(r.authenticate(Some(&format!("Bearer {bad}")), "x").unwrap_err().status, 401);
 
     // Scope: the other project does not exist for this device.
-    assert_eq!(r.project(&c, &pb).status, 404);
-    assert_eq!(r.project(&c, &pa).status, 200);
+    assert_eq!(r.project(&c, &pb, false).status, 404);
+    assert_eq!(r.project(&c, &pa, false).status, 200);
     let st = r.status(&c);
     assert_eq!(st.body["data"]["projects"].as_array().unwrap().len(), 1);
     assert!(st.body["data"]["cursor"].as_str().unwrap().contains('.'));

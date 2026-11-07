@@ -248,7 +248,9 @@ async fn handle(remote: Arc<Remote>, req: Request<Incoming>, ip: String) -> Resp
         let s = segs.iter().map(String::as_str).collect::<Vec<_>>();
         match (&m, s.as_slice()) {
             (&Method::GET, ["v1", "status"]) => r.status(&c),
-            (&Method::GET, ["v1", "projects", pid]) => r.project(&c, pid),
+            (&Method::GET, ["v1", "projects", pid]) => {
+                r.project(&c, pid, q.get("full").is_some_and(|v| v == "1"))
+            }
             (&Method::GET, ["v1", "tasks", tid]) => r.task(&c, tid),
             (&Method::GET, ["v1", "runs", rid, "log"]) => r.run_log(&c, rid, &q),
             (&Method::GET, ["v1", "requests", id]) => r.request_status(&c, id),

@@ -931,13 +931,14 @@ impl Remote {
         }))
     }
 
-    pub fn project(&self, c: &Caller, pid: &str) -> Resp {
+    /// `full`: every run (default: latest attempts, see `board_view`).
+    pub fn project(&self, c: &Caller, pid: &str, full: bool) -> Resp {
         let p = match self.project_in_scope(c, pid) {
             Ok(p) => p,
             Err(r) => return r,
         };
         let cursor = self.feed.cursor();
-        let b = match self.orch.board(&p.id) {
+        let b = match self.orch.board_view(&p.id, full) {
             Ok(b) => b,
             Err(e) => return err(500, "internal", e),
         };
@@ -954,6 +955,7 @@ impl Remote {
             "placements": b.placements.iter().map(Self::placement_view).collect::<Vec<_>>(),
             "tasks": b.tasks.iter().map(Self::task_view).collect::<Vec<_>>(),
             "runs": b.runs.iter().map(Self::run_view).collect::<Vec<_>>(),
+            "omitted_runs": b.omitted_runs,
             "inbox": b.inbox.iter().map(|d| json!({
                 "id": d.id, "kind": d.kind, "task_id": d.task_id, "run_id": d.run_id,
                 "text": clip(&d.text, 600), "from_user": d.from_user, "dead": d.dead,

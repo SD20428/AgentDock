@@ -51,6 +51,10 @@ pub struct Orchestrator {
     /// Serialises every mutation and the pump.
     lock: Mutex<()>,
     clones: Mutex<HashMap<String, Arc<git_ops::CloneJob>>>,
+    /// Active (starting / running) run ids per project, so the 700 ms pump
+    /// does not read the whole run history. Built once per project from the
+    /// store, then kept current by `save_run` (the only writer of run status).
+    active: Mutex<HashMap<String, HashSet<String>>>,
 }
 
 fn new_id() -> String {
@@ -154,6 +158,8 @@ pub struct Board {
     pub runtimes: Vec<runtime::RuntimeSupport>,
     pub manager_busy: bool,
     pub git_root: Option<String>,
+    /// Older runs left out of this view (`board_view(.., full: false)`).
+    pub omitted_runs: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -173,6 +179,7 @@ impl Orchestrator {
             env: RwLock::new(None),
             lock: Mutex::new(()),
             clones: Mutex::new(HashMap::new()),
+            active: Mutex::new(HashMap::new()),
         }
     }
 
@@ -288,8 +295,50 @@ impl Orchestrator {
         self.save("tasks", &t.id.clone(), &t.project_id.clone(), t)
     }
 
-    fn save_run(&self, r: &Run) -> Result<(), String> {
-        self.save("runs", &r.id, &r.project_id, r)
+    pub(crate) fn save_run(&self, r: &Run) -> Result<(), String> {
+        self.save("runs", &r.id, &r.project_id, r)?;
+        let mut idx = self.active.lock().unwrap();
+        if let Some(set) = idx.get_mut(&r.project_id) {
+            if run_status::is_active(&r.status) {
+                set.insert(r.id.clone());
+            } else {
+                set.remove(&r.id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Active runs of a project (index; full scan only the first time).
+    pub(crate) fn active_runs(&self, project_id: &str) -> Result<Vec<Run>, String> {
+        let ids: Vec<String> = {
+            let mut idx = self.active.lock().unwrap();
+            if !idx.contains_key(project_id) {
+                drop(idx);
+                let set: HashSet<String> = self
+                    .list::<Run>("runs", Some(project_id))?
+                    .into_iter()
+                    .filter(|r| run_status::is_active(&r.status))
+                    .map(|r| r.id)
+                    .collect();
+                idx = self.active.lock().unwrap();
+                idx.entry(project_id.to_string()).or_insert(set);
+            }
+            idx[project_id].iter().cloned().collect()
+        };
+        let mut out = vec![];
+        for id in ids {
+            match self.load::<Run>("runs", &id)? {
+                Some(r) if run_status::is_active(&r.status) => out.push(r),
+                _ => {
+                    // Changed outside `save_run` or deleted: drop from the index.
+                    if let Some(set) = self.active.lock().unwrap().get_mut(project_id) {
+                        set.remove(&id);
+                    }
+                }
+            }
+        }
+        out.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        Ok(out)
     }
 
     fn save_placement(&self, p: &mut Placement) -> Result<(), String> {
@@ -1359,7 +1408,45 @@ impl Orchestrator {
             manager_busy,
             git_root,
             project,
+            omitted_runs: 0,
         })
+    }
+
+    /// Board for screens: unless `full`, only the latest attempts per task
+    /// (5), the latest manager turns (30) and every active run; the number
+    /// left out is reported so the UI can load the rest on demand.
+    pub fn board_view(&self, project_id: &str, full: bool) -> Result<Board, String> {
+        let mut b = self.board(project_id)?;
+        if full {
+            return Ok(b);
+        }
+        const PER_TASK: usize = 5;
+        const TURNS: usize = 30;
+        let mut keep: HashSet<String> = HashSet::new();
+        let mut by_task: HashMap<String, Vec<&Run>> = HashMap::new();
+        let mut turns: Vec<&Run> = vec![];
+        for r in &b.runs {
+            if run_status::is_active(&r.status) {
+                keep.insert(r.id.clone());
+            }
+            match (&r.kind[..], &r.task_id) {
+                ("manager_turn", _) => turns.push(r),
+                (_, Some(t)) => by_task.entry(t.clone()).or_default().push(r),
+                _ => {
+                    keep.insert(r.id.clone());
+                }
+            }
+        }
+        for list in by_task.values_mut() {
+            list.sort_by(|a, z| z.attempt.cmp(&a.attempt).then(z.created_at.cmp(&a.created_at)));
+            keep.extend(list.iter().take(PER_TASK).map(|r| r.id.clone()));
+        }
+        turns.sort_by(|a, z| z.created_at.cmp(&a.created_at));
+        keep.extend(turns.iter().take(TURNS).map(|r| r.id.clone()));
+        let before = b.runs.len();
+        b.runs.retain(|r| keep.contains(&r.id));
+        b.omitted_runs = before - b.runs.len();
+        Ok(b)
     }
 
     /// Placements of an asset across projects (Agents screen).
@@ -1394,11 +1481,8 @@ impl Orchestrator {
 
     fn pump_project(&self, project: &Project) -> Result<(), String> {
         let mut changed = false;
-        // 1. Finished runs.
-        for r in self.list::<Run>("runs", Some(&project.id))? {
-            if !run_status::is_active(&r.status) {
-                continue;
-            }
+        // 1. Finished runs (active ones only: see `active_runs`).
+        for r in self.active_runs(&project.id)? {
             let ended = match r.session_id.as_deref().and_then(|s| self.session(s)) {
                 Some(s) => {
                     !s.live || s.state.is_terminal() || s.state == SessionState::Disconnected
@@ -1425,7 +1509,7 @@ impl Orchestrator {
     fn schedule_tasks(&self, project: &Project) -> Result<bool, String> {
         let policy = &project.config.policy;
         let mut tasks: Vec<Task> = self.list("tasks", Some(&project.id))?;
-        let runs: Vec<Run> = self.list("runs", Some(&project.id))?;
+        let runs: Vec<Run> = self.active_runs(&project.id)?;
         let mut running = runs
             .iter()
             .filter(|r| r.kind == "task" && run_status::is_active(&r.status))
@@ -1779,10 +1863,10 @@ impl Orchestrator {
         let Some(mid) = project.config.manager_placement_id.clone() else {
             return Ok(false);
         };
-        let runs: Vec<Run> = self.list("runs", Some(&project.id))?;
-        if runs
+        if self
+            .active_runs(&project.id)?
             .iter()
-            .any(|r| r.kind == "manager_turn" && run_status::is_active(&r.status))
+            .any(|r| r.kind == "manager_turn")
         {
             return Ok(false);
         }

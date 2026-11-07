@@ -29,18 +29,37 @@ export function ProjectWorkspace({ info, projects, onBack, onRemoved }: { info: 
   const [focusDiag, setFocusDiag] = useState<string | null>(null);
   const [supportCtx, setSupportCtx] = useState<{ task_id?: string | null; session_id?: string | null } | null>(null);
   const [selectRequest, setSelectRequest] = useState<{ id: string; n: number } | null>(null);
+  // Full history on demand (default views leave old runs / diagnoses out).
+  const [full, setFull] = useState(false);
+  // Responses are applied only if they are the newest request of the current
+  // project: a slow older answer never overwrites a newer state.
+  const seq = useRef({ board: 0, support: 0 });
+  const lastPush = useRef(0);
+  const current = useRef(info.id);
+  current.current = info.id;
 
   const reload = useCallback(() => {
+    const pid = info.id;
+    const nb = ++seq.current.board;
     api
-      .projectBoard(info.id)
-      .then((b) => (setBoard(b), setError(null)))
-      .catch((e) => setError(errorText(e)));
+      .projectBoard(pid, full)
+      .then((b) => {
+        if (current.current !== pid || nb !== seq.current.board) return;
+        setBoard(b);
+        setError(null);
+      })
+      .catch((e) => current.current === pid && nb === seq.current.board && setError(errorText(e)));
     // Support is separate: its failure never hides the project's work.
+    const ns = ++seq.current.support;
     api
-      .supportState(info.id)
-      .then((s) => (setSupport(s), setSupportError(null)))
-      .catch((e) => setSupportError(errorText(e)));
-  }, [info.id]);
+      .supportState(pid, full)
+      .then((s) => {
+        if (current.current !== pid || ns !== seq.current.support) return;
+        setSupport(s);
+        setSupportError(null);
+      })
+      .catch((e) => current.current === pid && ns === seq.current.support && setSupportError(errorText(e)));
+  }, [info.id, full]);
   useEffect(() => {
     reload();
     // Pushed by the supervisor on every change of this project's work; the
@@ -48,13 +67,17 @@ export function ProjectWorkspace({ info, projects, onBack, onRemoved }: { info: 
     const un = listen<{ project_id: string }>("orchestration-updated", (e) => {
       // "" = support items spanning every project (questions, settings).
       if (e.payload.project_id !== info.id && e.payload.project_id !== "") return;
+      lastPush.current = Date.now();
       if (timer.current !== null) return;
       timer.current = window.setTimeout(() => {
         timer.current = null;
         reload();
       }, 250);
     });
-    const iv = window.setInterval(reload, 5000);
+    // Safety net for a missed push only: skipped while pushes keep arriving.
+    const iv = window.setInterval(() => {
+      if (Date.now() - lastPush.current > 15000) reload();
+    }, 15000);
     return () => {
       un.then((f) => f());
       window.clearInterval(iv);
@@ -114,6 +137,15 @@ export function ProjectWorkspace({ info, projects, onBack, onRemoved }: { info: 
         ))}
       </nav>
       {error && <Msg m={{ ok: false, text: error }} />}
+      {board && !full && (board.omitted_runs > 0 || (support?.omitted_diagnoses ?? 0) > 0) && (
+        <div className="text-xs text-slate-500">
+          오래된 기록 일부를 생략했습니다 (실행 {board.omitted_runs}개
+          {(support?.omitted_diagnoses ?? 0) > 0 ? ` · 해결된 진단 ${support?.omitted_diagnoses}개` : ""}).{" "}
+          <button type="button" className={btnSm} onClick={() => setFull(true)}>
+            전체 기록 불러오기
+          </button>
+        </div>
+      )}
       <div className="min-h-0 flex-1 overflow-y-auto">
         {!board ? (
           <div className="text-sm text-slate-500">불러오는 중…</div>

@@ -72,6 +72,8 @@ pub struct SupportState {
     pub diagnoses: Vec<Diagnosis>,
     pub actions: Vec<Action>,
     pub runs: Vec<SupportRun>,
+    /// Resolved diagnoses left out (`full: false` keeps the latest 50).
+    pub omitted_diagnoses: usize,
 }
 
 /// User question.
@@ -384,6 +386,11 @@ impl Support {
     /// Settings, status, diagnoses / actions (of one project + the questions
     /// spanning every project) and the support runs behind them.
     pub fn state(&self, project_id: Option<&str>) -> Result<SupportState, String> {
+        self.state_view(project_id, true)
+    }
+
+    /// Unless `full`: every open diagnosis and the latest 50 resolved ones.
+    pub fn state_view(&self, project_id: Option<&str>, full: bool) -> Result<SupportState, String> {
         let cfg = self.config();
         let (requests, cost, running) = self.usage_24h();
         let runs_all: Vec<SupportRun> = self.list("support_runs", None)?;
@@ -405,6 +412,19 @@ impl Support {
             None => self.list("diagnoses", None)?,
         };
         diagnoses.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        let mut omitted = 0;
+        if !full {
+            let mut resolved = 0;
+            let before = diagnoses.len();
+            diagnoses.retain(|d| {
+                if d.status != diag_status::RESOLVED {
+                    return true;
+                }
+                resolved += 1;
+                resolved <= 50
+            });
+            omitted = before - diagnoses.len();
+        }
         for d in diagnoses.iter_mut() {
             for r in d.evidence.iter_mut().chain(d.accessed.iter_mut()) {
                 r.available = Some(self.ref_available(r));
@@ -438,6 +458,7 @@ impl Support {
             diagnoses,
             actions,
             runs,
+            omitted_diagnoses: omitted,
         })
     }
 

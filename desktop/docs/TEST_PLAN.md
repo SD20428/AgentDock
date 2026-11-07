@@ -510,3 +510,26 @@ unregister). `finalize_run` maps a run with a recorded stop request to `cancelle
 observes (except a lost / disconnected session → `unknown`), and logs task id, run id, stop time, observed
 state, `live` and exit code when the two disagree. Not verified by running: the regression test is the
 existing `failure_retry_cancel_and_recovery`, which needs repeated parallel runs.
+
+## D-02 runtime "verified" scope
+
+`RuntimeSupport.verified_scope` names where delegation was verified (Linux/WSL2 headless + Claude Code 2.1.x,
+rounds 7–8); the runtime picker shows it instead of an unqualified "검증됨". Windows procedure:
+[WINDOWS_VERIFY.md](WINDOWS_VERIFY.md) — **not run** (no Windows GUI here).
+
+## D-03 phone base
+
+Already in round 9 (listener keeps the supervisor alive while on; off stops it; device auth / revoke; persisted
+request ids). Added: an `offline` feed notice (`shutdown` / `remote_off` / `restart`) sent before the listener
+closes, so the phone can tell an intentional stop from a network loss. Real phone / LAN / external: **not run**.
+
+## D-04 history and polling
+
+* Pump: an active-run index per project (`Orchestrator::active_runs`, kept by `save_run`) replaces three full
+  run-history reads every 700 ms (finalise, schedule, manager check).
+* Views: `project_board` / `GET /v1/projects/{id}` return the latest 5 attempts per task, the latest 30 manager
+  turns and all active runs with `omitted_runs`; `support_state` keeps open + latest 50 resolved diagnoses
+  (`omitted_diagnoses`); "전체 기록 불러오기" loads everything.
+* UI: responses are applied only if they are the newest request of the current project (no stale overwrite on
+  project switch / slow answers); the 5 s polling became a 15 s safety net that is skipped while pushes arrive.
+* **Not measured** (build/run skipped): before/after timings and sizes per history size are still to be taken.

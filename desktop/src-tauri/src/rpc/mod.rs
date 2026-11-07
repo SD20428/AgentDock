@@ -547,7 +547,10 @@ fn orch_dispatch(core: &Arc<AppCore>, method: &str, p: &Value) -> Result<Value, 
             p_opt(p, "branch").as_deref(),
             p_opt(p, "remote_url").as_deref(),
         )?),
-        "project_board" => to_value(o.board(&p_str(p, "project_id")?)?),
+        "project_board" => to_value(o.board_view(
+            &p_str(p, "project_id")?,
+            p.get("full").and_then(Value::as_bool).unwrap_or(false),
+        )?),
         "create_placement" => {
             let input: PlacementInput = p_val(p, "placement")?;
             to_value(o.create_placement(&p_str(p, "project_id")?, input)?)
@@ -612,7 +615,10 @@ fn support_dispatch(core: &Arc<AppCore>, method: &str, p: &Value) -> Result<Valu
     use crate::support::{model::SupportConfig, AskInput};
     let s = &core.support;
     match method {
-        "support_state" => to_value(s.state(p_opt(p, "project_id").as_deref())?),
+        "support_state" => to_value(s.state_view(
+            p_opt(p, "project_id").as_deref(),
+            p.get("full").and_then(Value::as_bool).unwrap_or(false),
+        )?),
         "support_set_config" => {
             let cfg: SupportConfig = p_val(p, "config")?;
             to_value(s.set_config(cfg)?)

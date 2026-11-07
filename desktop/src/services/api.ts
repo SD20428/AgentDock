@@ -147,7 +147,7 @@ export const api = {
   updateProject: (id: string, patch: { name?: string; description?: string; default_runtime?: string; default_model?: string; policy?: Policy }) =>
     rpc<Project>("update_project", { id, patch }),
   connectGit: (id: string, branch: string | null, remoteUrl: string | null) => rpc<Project>("connect_git", { id, branch, remote_url: remoteUrl }),
-  projectBoard: (projectId: string) => rpc<Board>("project_board", { project_id: projectId }),
+  projectBoard: (projectId: string, full = false) => rpc<Board>("project_board", { project_id: projectId, full }),
   createPlacement: (projectId: string, placement: PlacementInput) => rpc<Placement>("create_placement", { project_id: projectId, placement }),
   updatePlacement: (id: string, placement: PlacementInput) => rpc<Placement>("update_placement", { id, placement }),
   retirePlacement: (id: string) => rpc<Placement>("retire_placement", { id }),
@@ -187,7 +187,7 @@ export const api = {
   mergePreview: (projectId: string, branch: string, target: string) => rpc<MergePreview>("merge_preview", { project_id: projectId, branch, target }),
   mergeBranch: (projectId: string, branch: string, target: string) => rpc<string>("merge_branch", { project_id: projectId, branch, target, confirm: true }),
   // ---- AI support (diagnoses, proposals; the support AI's tools run in the supervisor) ----
-  supportState: (projectId: string | null) => rpc<SupportState>("support_state", { project_id: projectId }),
+  supportState: (projectId: string | null, full = false) => rpc<SupportState>("support_state", { project_id: projectId, full }),
   supportSetConfig: (config: SupportConfig) => rpc<SupportConfig>("support_set_config", { config }),
   supportTest: (config: SupportConfig | null) => rpc<SupportRun>("support_test", { config }),
   supportAsk: (input: SupportAskInput) => rpc<Diagnosis>("support_ask", { input }),
