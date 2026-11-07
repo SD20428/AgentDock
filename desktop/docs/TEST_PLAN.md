@@ -546,3 +546,13 @@ closes, so the phone can tell an intentional stop from a network loss. Real phon
   raising / clearing the budget releases the hold. Running runs finish.
 * Small tasks: "작업자에게 바로" in the goal box opens the task form pre-filled (no manager turn).
 * **Not measured**: cost / time comparison before and after the context change.
+
+## D-06 setup and maintenance
+
+* Project list: "시작하기" guide (runtime → project → manager AI → first goal), hidden once all done.
+* Task detail: "다음 행동" from AgentDock's facts (`nextAction`: approval, blocked prerequisite, unknown after
+  restart, CLI auth failure, missing report, worker-reported failure, serial wait). vitest cases written, **not run**.
+* Node: `engines.node >=22.12.0` and `.nvmrc` (Vite 8 needs ^20.19 || >=22.12); the local Node 22.11 was not
+  upgraded (environment change left to the user). CI uses `node-version: 22` (latest 22.x).
+* Splitting the large orchestrator / support modules and screens is **deferred** on purpose: update_d.md asks to
+  do it only after the behaviour is verified, and nothing in this round was compiled or run.

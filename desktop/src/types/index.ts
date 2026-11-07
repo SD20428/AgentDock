@@ -557,6 +557,7 @@ export interface RunResult {
     commands: Verification[];
     final_text: string | null;
     runtime_error: boolean;
+    usage?: { input_tokens: number | null; output_tokens: number | null; cost_usd: number | null } | null;
   };
 }
 

@@ -53,6 +53,40 @@ export function taskAttention(t: Task, runs: Run[]): string | null {
   }
 }
 
+/**
+ * What the user can do next about a task, from AgentDock's own facts (status,
+ * collected exit / runtime error, open questions) — so the cause does not
+ * have to be read out of the logs. null: nothing to do.
+ */
+export function nextAction(t: Task, runs: Run[]): string | null {
+  const latest = runs[runs.length - 1];
+  if (runs.some((r) => r.questions.some((q) => !q.answer))) return "실행 상세의 질문에 답하면 새 시도로 이어집니다.";
+  switch (t.status) {
+    case "needs_approval":
+      return "관리 AI가 만든 작업입니다. 내용을 확인하고 '승인하고 실행'을 누르세요.";
+    case "blocked":
+      return "선행 작업이 실패·취소되었습니다. 선행 작업을 재시도하거나 선행 관계를 바꾸세요.";
+    case "unknown":
+      return "Supervisor 재시작 등으로 실행 결과를 확인할 수 없습니다. 변경 파일을 확인한 뒤 재시도하세요 (자동 재실행하지 않음).";
+    case "pending":
+      return t.status_reason.includes("직렬") ? "같은 폴더를 쓰는 작업이 끝나면 시작합니다." : null;
+    case "failed": {
+      const c = latest?.result?.collected;
+      const reported = latest?.result?.reported;
+      if (!latest) return "실행 기록이 없습니다. 재시도하세요.";
+      if (c?.runtime_error && /auth|login|api key|401|로그인|인증/i.test(c.final_text ?? latest.status_reason))
+        return "AI CLI 인증 문제로 보입니다. 터미널에서 CLI 로그인 상태를 확인한 뒤 재시도하세요.";
+      if (latest.status_reason.includes("작업 경로") || latest.status_reason.includes("찾을 수 없습니다"))
+        return "실행 경로나 런타임을 찾지 못했습니다. 프로젝트 폴더·런타임 설치를 확인하세요.";
+      if (latest.result?.outcome === "failed") return "작업자가 실패를 보고했습니다. 결과의 남은 문제를 보고 지시를 고쳐 재시도하거나 관리 AI에 맡기세요.";
+      if (!reported) return "작업자가 결과를 보고하지 않고 끝났습니다. 세션 로그를 보거나 'AI 지원에 묻기'로 원인을 확인하세요.";
+      return "실패 원인을 'AI 지원에 묻기'로 진단하거나 지시를 고쳐 재시도하세요.";
+    }
+    default:
+      return null;
+  }
+}
+
 export function buildTree(b: Board): TreeNode {
   const placements = new Map(b.placements.map((p) => [p.id, p]));
   const runsByTask = new Map<string, Run[]>();

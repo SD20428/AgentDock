@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, errorText } from "../../services/api";
-import { RUN_STATUS_LABEL, type TreeNode } from "../../lib/projectTree";
+import { nextAction, RUN_STATUS_LABEL, type TreeNode } from "../../lib/projectTree";
 import { formatDateTime } from "../../lib/status";
 import { useApp } from "../../stores/AppStore";
 import type { Board, MergePreview, Placement, Question, Run, Task } from "../../types";
@@ -283,6 +283,11 @@ function TaskBody({ board, node, reload, onSelect }: { board: Board; node: Extra
         <TaskPill status={t.status} />
         <span className="text-xs text-slate-500">{t.status_reason}</span>
       </div>
+      {nextAction(t, node.runs) && (
+        <div className="rounded border border-sky-900 bg-sky-950/20 px-2 py-1 text-xs text-sky-200" data-testid="next-action">
+          다음 행동: {nextAction(t, node.runs)}
+        </div>
+      )}
       <div className="flex flex-wrap gap-2">
         {t.status === "needs_approval" && (
           <button type="button" className={btnPrimary} disabled={busy} onClick={() => act("승인", () => api.approveTask(t.id))}>

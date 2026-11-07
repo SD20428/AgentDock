@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Board, Placement, Run, Task } from "../types";
-import { buildTree, pathTo, taskAttention, visibleRows } from "./projectTree";
+import { buildTree, nextAction, pathTo, taskAttention, visibleRows } from "./projectTree";
 
 const pl = (id: string, role: "manager" | "worker", name: string): Placement =>
   ({ id, project_id: "p", role, name, role_description: "", runtime: "claude_code", allowed_tools: [], tool_asset_ids: [] }) as unknown as Placement;
@@ -72,5 +72,21 @@ describe("project tree", () => {
     expect(taskAttention(task("a", { status: "completed" }), [])).toBeNull();
     const q = run("r", "a", 1, { questions: [{ id: "q", text: "?", asked_at: "", answer: null, answered_at: null }] });
     expect(taskAttention(task("a", { status: "running" }), [q])).toBe("질문 답변 필요");
+  });
+});
+
+describe("next action", () => {
+  const task = (status: string, reason = ""): Task => ({ id: "t", status, status_reason: reason } as unknown as Task);
+  it("explains blocked, unknown and approval states", () => {
+    expect(nextAction(task("blocked"), [])).toContain("선행");
+    expect(nextAction(task("unknown"), [])).toContain("자동 재실행하지 않음");
+    expect(nextAction(task("needs_approval"), [])).toContain("승인");
+    expect(nextAction(task("completed"), [])).toBeNull();
+  });
+  it("tells an auth failure apart from a missing report", () => {
+    const run = (collected: object, reported: boolean) =>
+      ({ questions: [], status_reason: "", result: { reported, outcome: null, collected } }) as unknown as Run;
+    expect(nextAction(task("failed"), [run({ runtime_error: true, final_text: "Invalid API key · Please run /login" }, false)])).toContain("인증");
+    expect(nextAction(task("failed"), [run({ runtime_error: false, final_text: null }, false)])).toContain("보고하지 않고");
   });
 });

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { CreateProjectForm } from "../components/project/CreateProjectForm";
 import { ProjectWorkspace } from "../components/project/ProjectWorkspace";
 import { btnPrimary } from "../components/project/ui";
@@ -51,6 +51,7 @@ export function Projects() {
         </div>
       )}
       {error && <div className="text-sm text-rose-300">{error}</div>}
+      <SetupGuide runtimes={runtimes} projects={projects} onNew={() => setCreating(true)} onOpen={setSelected} />
       <div className="grid grid-cols-1 gap-3 lg:grid-cols-2 2xl:grid-cols-3">
         {projects.length === 0 && <div className="text-sm text-slate-500">등록된 프로젝트가 없습니다.</div>}
         {projects.map((p) => (
@@ -100,5 +101,61 @@ function ProjectCard({ p, onSelect }: { p: ProjectInfo; onSelect: () => void }) 
       </div>
       {running[0] && <div className="mt-2 truncate text-xs text-slate-500">현재 작업: {running[0].name}</div>}
     </button>
+  );
+}
+
+/** First-run steps: runtime → project → manager AI → first goal (hidden once done). */
+function SetupGuide({ runtimes, projects, onNew, onOpen }: { runtimes: RuntimeSupport[]; projects: ProjectInfo[]; onNew: () => void; onOpen: (id: string) => void }) {
+  const runtimeOk = runtimes.some((r) => r.available);
+  const withManager = projects.find((p) => p.config?.manager_placement_id);
+  const firstWithout = projects.find((p) => !p.config?.manager_placement_id);
+  const goalSent = projects.some((p) => (p.config?.usage?.manager_runs ?? 0) > 0 || (p.config?.auto_turns ?? 0) > 0);
+  const steps: Array<{ done: boolean; label: string; action?: ReactNode }> = [
+    {
+      done: runtimeOk,
+      label: runtimeOk
+        ? `AI 런타임 확인: ${runtimes.filter((r) => r.available).map((r) => r.label).join(", ")}`
+        : "AI 런타임 설치·로그인 필요 (Claude Code 또는 Codex CLI를 설치한 뒤 앱을 다시 여세요)",
+    },
+    {
+      done: projects.length > 0,
+      label: "프로젝트 연결 (기존 저장소·clone·init·Git 없이)",
+      action: projects.length === 0 ? (
+        <button type="button" className="underline" onClick={onNew}>
+          새 프로젝트
+        </button>
+      ) : undefined,
+    },
+    {
+      done: !!withManager,
+      label: "메인 관리 AI 지정 (프로젝트 → 관리 AI·배치 탭)",
+      action: !withManager && firstWithout ? (
+        <button type="button" className="underline" onClick={() => onOpen(firstWithout.id)}>
+          {firstWithout.name} 열기
+        </button>
+      ) : undefined,
+    },
+    {
+      done: goalSent,
+      label: "첫 목표 전달 (작업 트리 탭 위쪽 입력란) — 작은 일은 '작업자에게 바로'",
+      action: withManager && !goalSent ? (
+        <button type="button" className="underline" onClick={() => onOpen(withManager.id)}>
+          {withManager.name} 열기
+        </button>
+      ) : undefined,
+    },
+  ];
+  if (steps.every((s) => s.done)) return null;
+  return (
+    <section className="rounded-lg border border-sky-900 bg-sky-950/20 p-3 text-sm" data-testid="setup-guide">
+      <h3 className="mb-1 text-xs font-semibold text-sky-200">시작하기</h3>
+      <ol className="flex flex-col gap-1 text-xs">
+        {steps.map((s, i) => (
+          <li key={i} className={s.done ? "text-slate-500 line-through" : "text-slate-200"}>
+            {s.done ? "✓" : `${i + 1}.`} {s.label} {s.action}
+          </li>
+        ))}
+      </ol>
+    </section>
   );
 }
