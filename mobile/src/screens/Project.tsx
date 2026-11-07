@@ -27,14 +27,14 @@ export function ProjectScreen({ projectId }: { projectId: string }) {
       <div className="card">
         <b>{project.name}</b>
         <div className="small muted">{project.description}</div>
-        <div className="small muted">작업 트리 수신 {relTime(board?.receivedAt)}</div>
+        <div className="small muted">작업 트리 수신 {relTime(board?.receivedAt)}{board?.omittedRuns ? ` · 오래된 실행 시도 ${board.omittedRuns}개는 생략됨` : ""}</div>
         <div className="row wrap" style={{ marginTop: 8 }}>
           {caps?.features.goal && (
             <button className="btn small primary" disabled={!project.manager} onClick={() => nav.push({ name: "goal", projectId })}>
               관리 AI에 목표 전달
             </button>
           )}
-          {caps?.features.start_task && (
+          {caps?.features.startTask && (
             <button className="btn small" disabled={!canControl} onClick={() => nav.push({ name: "start", projectId, parentTaskId: null })}>
               작업 시작
             </button>
@@ -76,7 +76,7 @@ function Node({
         </button>
         <div className="lbl" onClick={() => onOpen(node)}>
           <div className="ellipsis">{node.kind === "manager" ? <b>{node.label}</b> : node.label}</div>
-          {node.task?.status_reason && <div className="small muted ellipsis">{node.task.status_reason}</div>}
+          {node.task?.statusReason && <div className="small muted ellipsis">{node.task.statusReason}</div>}
         </div>
         <StatusChip status={node.status} />
       </div>

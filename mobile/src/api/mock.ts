@@ -1,570 +1,515 @@
-// In-memory MOCK of the computer side of Remote API v1.
-// Purpose: UI development and client tests only. Everything it returns is fabricated demo data;
-// the UI labels a mock computer as "목업" everywhere. It is also a readable reference of the
-// server rules the client relies on (idempotency, versions, retention, revocation).
+// In-memory MOCK of the computer's Remote API v1, speaking the same wire format and rules as
+// desktop/src-tauri/src/remote (envelope, pairing, scopes, idempotent writes, expected_run_id,
+// change feed with resync). For UI development and client tests only — all data is fabricated
+// and the UI labels a mock computer as "목업" everywhere.
 
-import {
-  API_PREFIX,
-  API_VERSION,
-  type AttentionItem,
-  type Board,
-  type Capabilities,
-  type ErrorCode,
-  type LogLine,
-  type Placement,
-  type ProjectSummary,
-  type RemoteEvent,
-  type RemoteRequest,
-  type RequestStatus,
-  type Run,
-  type Task,
-} from "./contract";
 import type { FetchLike } from "./client";
+import type { WireFeed, WireProject, WireQuestion, WireRequest, WireRun, WireTask } from "./wire";
 
 export const MOCK_BASE_URL = "mock://demo-computer";
 
 interface Device {
   id: string;
   name: string;
-  token: string;
+  secret: string;
+  permission: "read" | "operate";
   revoked: boolean;
-  paired_at: string;
-  scopes: ("read" | "control")[];
 }
 
-type Dist<T> = T extends unknown ? Omit<T, "seq" | "at"> : never;
+interface Project {
+  id: string;
+  name: string;
+  description: string;
+  manager_placement_id: string | null;
+  manager_hold: string | null;
+}
+
+type Placement = WireProject["placements"][number] & { project_id: string };
+type Task = Omit<WireTask, "version"> & { project_id: string };
+type Run = WireRun & { project_id: string };
+type Stored = WireRequest & { hash: string; http: number; device: string };
 
 class HttpErr extends Error {
-  constructor(readonly status: number, readonly code: ErrorCode, msg: string) {
+  constructor(readonly status: number, readonly code: string, msg: string, readonly current?: unknown) {
     super(msg);
   }
 }
 
 export interface MockOptions {
   pairingCode?: string;
-  /** Number of events kept for cursor resume. */
+  /** Feed items kept for cursor resume. */
   retention?: number;
   now?: () => Date;
-  /** Simulate the computer being off / unreachable. */
   offline?: boolean;
+  permission?: "read" | "operate";
 }
 
 export class MockComputer {
   pairingCode: string;
   pairingExpiresAt: number;
   offline: boolean;
-  /** Drop the next N responses after the server processed the request (response lost). */
+  /** Process the next N requests but lose the response (phone never sees it). */
   dropResponses = 0;
+  /** After an announced shutdown: answer the feed once more, then stop answering. */
+  private goingDown = false;
+  permission: "read" | "operate";
   readonly devices: Device[] = [];
-  readonly projects: ProjectSummary[] = [];
+  readonly projects: Project[] = [];
   readonly placements: Placement[] = [];
   readonly tasks: Task[] = [];
   readonly runs: Run[] = [];
-  readonly attention: AttentionItem[] = [];
-  readonly logs = new Map<string, LogLine[]>();
-  readonly requests = new Map<string, { hash: string; status: RequestStatus }>();
-  /** How many times each request actually produced work (for duplicate checks in tests). */
+  readonly inbox: (WireProject["inbox"][number] & { project_id: string })[] = [];
+  readonly logs = new Map<string, { event_id: string; type: string; at: string; payload: Record<string, unknown> }[]>();
+  readonly requests = new Map<string, Stored>();
+  /** request key → number of times the effect actually ran (duplicate checks). */
   readonly executions = new Map<string, number>();
-  private events: RemoteEvent[] = [];
+  epoch = "e1";
+  private feed: WireFeed["items"] = [];
   private seq = 0;
   private idn = 0;
   private readonly retention: number;
   private readonly now: () => Date;
 
   constructor(opts: MockOptions = {}) {
-    this.pairingCode = opts.pairingCode ?? "483921";
-    this.retention = opts.retention ?? 500;
+    this.pairingCode = opts.pairingCode ?? "ABCD2345";
+    this.retention = opts.retention ?? 2000;
     this.now = opts.now ?? (() => new Date());
-    this.pairingExpiresAt = this.now().getTime() + 10 * 60_000;
+    this.pairingExpiresAt = this.now().getTime() + 5 * 60_000;
     this.offline = opts.offline ?? false;
+    this.permission = opts.permission ?? "operate";
     this.seed();
   }
 
-  /** fetch-compatible entry point used by RemoteClient. */
   readonly fetch: FetchLike = async (input, init) => {
     if (this.offline) throw new TypeError("Failed to fetch");
-    const url = new URL(input.replace(/^mock:\/\/[^/]+/, "http://mock"));
+    const url = new URL(input.replace(/^[a-z]+:\/\/[^/]+/, "http://mock"));
     const method = init?.method ?? "GET";
     let status = 200;
     let body: unknown;
     try {
-      if (!url.pathname.startsWith(API_PREFIX)) throw new HttpErr(404, "not_found", "unknown path");
-      const ver = new Headers(init?.headers).get("AgentDock-Api-Version");
-      if (ver !== API_VERSION) throw new HttpErr(400, "unsupported_version", `api version ${ver}`);
-      body = this.route(method, url.pathname.slice(API_PREFIX.length), url.searchParams, init);
+      const r = this.route(method, url.pathname.split("/").filter(Boolean), url.searchParams, init);
+      status = r.status;
+      body = { api_version: 1, data: r.data };
     } catch (e) {
       if (!(e instanceof HttpErr)) throw e;
       status = e.status;
-      body = { error: { code: e.code, message: e.message, retryable: e.status >= 500 || e.status === 429 } };
+      body = { api_version: 1, error: { code: e.code, message: e.message, ...(e.current ? { current: e.current } : {}) } };
     }
     if (this.dropResponses > 0) {
       this.dropResponses--;
-      throw new TypeError("Failed to fetch"); // processed, but the phone never sees the answer
+      throw new TypeError("Failed to fetch");
     }
-    return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+    if (this.goingDown && url.pathname === "/v1/events") {
+      this.goingDown = false;
+      this.offline = true;
+    }
+    return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json", "agentdock-api": "1" } });
   };
 
   // ---------------- routing ----------------
 
-  private route(method: string, path: string, q: URLSearchParams, init?: RequestInit): unknown {
-    const json = () => (init?.body ? JSON.parse(String(init.body)) : {});
-    if (method === "GET" && path === "/info")
-      return { api_versions: [API_VERSION], computer_id: "mock-pc", computer_name: "데모 컴퓨터 (목업)", pairing_open: true, network: "lan" };
-    if (method === "POST" && path === "/pair") return this.pair(json());
+  private route(method: string, seg: string[], q: URLSearchParams, init?: RequestInit): { status: number; data: unknown } {
+    const ok = (data: unknown) => ({ status: 200, data });
+    const body = () => {
+      try {
+        const v = JSON.parse(String(init?.body ?? ""));
+        if (v && typeof v === "object" && !Array.isArray(v)) return v as Record<string, unknown>;
+      } catch {
+        /* fallthrough */
+      }
+      throw new HttpErr(400, "bad_request", "JSON 객체 본문이 필요합니다");
+    };
+    const path = seg.join("/");
+    if (method === "GET" && path === "v1/hello") return ok({ app: "agentdock", api_versions: [1] });
+    if (method === "POST" && path === "v1/pair") return this.pair(body());
 
     const dev = this.auth(init);
-    let m: RegExpMatchArray | null;
-    if (method === "DELETE" && path === "/device") {
-      dev.revoked = true;
-      return { revoked: true };
+    const [, a, id, b, c] = seg;
+    if (method === "GET" && path === "v1/status") return ok(this.status(dev));
+    if (method === "GET" && a === "projects" && id && !b) return ok(this.project(id));
+    if (method === "GET" && a === "runs" && b === "log") return ok(this.log(id, q));
+    if (method === "GET" && path === "v1/events") return ok(this.since(q.get("cursor")));
+    if (method === "GET" && a === "requests" && id) {
+      const r = this.requests.get(`${dev.id}:${id}`);
+      if (!r) throw new HttpErr(404, "not_found", "이 기기에서 받은 적 없는 요청 ID입니다");
+      return { status: r.status === "unknown" ? 202 : r.http, data: view(r) };
     }
-    if (method === "GET" && path === "/capabilities") return this.capabilities(dev);
-    if (method === "GET" && path === "/projects")
-      return { cursor: String(this.seq), generated_at: this.iso(), projects: this.projects };
-    if (method === "GET" && (m = path.match(/^\/projects\/([^/]+)\/board$/))) return this.board(decodeURIComponent(m[1]));
-    if (method === "GET" && path === "/events") return this.eventPage(q.get("cursor") ?? "0");
-    if (method === "GET" && (m = path.match(/^\/runs\/([^/]+)\/log$/))) return this.logPage(decodeURIComponent(m[1]), q);
-    if (method === "GET" && (m = path.match(/^\/runs\/([^/]+)\/result$/))) return this.resultView(decodeURIComponent(m[1]));
-    if (method === "GET" && (m = path.match(/^\/runs\/([^/]+)\/diff$/))) return this.diffChunk(decodeURIComponent(m[1]), q);
-    if (method === "POST" && path === "/requests") {
-      if (!dev.scopes.includes("control")) throw new HttpErr(403, "forbidden_scope", "read-only device");
-      return this.submit(json());
+    if (method === "POST") {
+      const bd = body();
+      if (a === "projects" && b === "messages") return this.write(dev, "send_message", id, bd, () => this.sendGoal(id, bd));
+      if (a === "projects" && b === "tasks") return this.write(dev, "create_task", id, bd, () => this.createTask(id, bd));
+      if (a === "projects" && b === "manager" && c === "stop") return this.write(dev, "stop_manager", id, bd, () => this.stopManager(id));
+      if (a === "tasks" && b === "approve") return this.write(dev, "approve_task", id, bd, () => this.approve(id));
+      if (a === "tasks" && b === "cancel") return this.write(dev, "cancel_task", id, bd, () => this.cancel(id, bd));
+      if (a === "tasks" && b === "retry") return this.write(dev, "retry_task", id, bd, () => this.retry(id, bd));
+      if (a === "runs" && b === "answer") return this.write(dev, "answer_question", id, bd, () => this.answer(id, bd));
     }
-    if (method === "GET" && (m = path.match(/^\/requests\/([^/]+)$/))) {
-      const r = this.requests.get(decodeURIComponent(m[1]));
-      if (!r) throw new HttpErr(404, "not_found", "request not received");
-      return r.status;
-    }
-    throw new HttpErr(404, "not_found", `${method} ${path}`);
+    throw new HttpErr(404, "not_found", "알 수 없는 경로입니다");
   }
 
   private auth(init?: RequestInit): Device {
     const h = new Headers(init?.headers).get("Authorization") ?? "";
-    const dev = this.devices.find((d) => `Bearer ${d.token}` === h);
-    if (!dev) throw new HttpErr(401, "unauthorized", "invalid token");
-    if (dev.revoked) throw new HttpErr(401, "device_revoked", "device revoked");
+    const tok = h.startsWith("Bearer ") ? h.slice(7) : "";
+    const [id, secret] = tok.split(".");
+    const dev = this.devices.find((d) => d.id === id && d.secret === secret);
+    if (!dev) throw new HttpErr(401, "unauthorized", "인증이 필요합니다");
+    if (dev.revoked) throw new HttpErr(401, "device_revoked", "이 기기의 연결 권한이 취소되었습니다");
     return dev;
   }
 
-  private pair(req: { code?: string; device_name?: string }) {
-    if (this.now().getTime() > this.pairingExpiresAt) throw new HttpErr(400, "pairing_code_expired", "code expired");
-    if (req.code !== this.pairingCode) throw new HttpErr(400, "pairing_code_invalid", "wrong code");
-    const dev: Device = {
-      id: `dev-${++this.idn}`,
-      name: req.device_name || "phone",
-      token: `tok-${Math.random().toString(36).slice(2)}${Math.random().toString(36).slice(2)}`,
-      revoked: false,
-      paired_at: this.iso(),
-      scopes: ["read", "control"],
-    };
+  private pair(b: Record<string, unknown>) {
+    const code = String(b.code ?? "").replace(/[\s-]/g, "").toUpperCase();
+    if (code !== this.pairingCode || this.now().getTime() > this.pairingExpiresAt)
+      throw new HttpErr(403, "pairing_invalid", "등록 코드가 잘못되었거나 만료되었습니다 — 컴퓨터에서 새 코드를 만드세요");
+    const dev: Device = { id: `dev${++this.idn}`, name: String(b.device_name ?? "핸드폰"), secret: Math.random().toString(36).slice(2), permission: this.permission, revoked: false };
     this.devices.push(dev);
-    this.pairingCode = `${Math.floor(100000 + Math.random() * 900000)}`; // one-time
+    this.pairingCode = `${Math.random().toString(36).slice(2, 10).toUpperCase()}`; // one-time
     return {
-      device_id: dev.id,
-      token: dev.token,
-      token_expires_at: null,
-      computer_id: "mock-pc",
-      computer_name: "데모 컴퓨터 (목업)",
-      scopes: dev.scopes,
-      projects: "all",
+      status: 201,
+      data: { device_id: dev.id, token: `${dev.id}.${dev.secret}`, permission: dev.permission, project_scope: "all", project_ids: [], computer: { host_id: "mock-pc", name: "데모 컴퓨터 (목업)" } },
     };
   }
 
-  private capabilities(dev: Device): Capabilities {
+  private status(dev: Device) {
     return {
-      api_version: API_VERSION,
-      computer_id: "mock-pc",
-      computer_name: "데모 컴퓨터 (목업)",
-      device: { id: dev.id, name: dev.name, scopes: dev.scopes, projects: "all", paired_at: dev.paired_at },
-      features: { goal: true, start_task: true, stop: true, retry: true, answer: true, approve: true, diff: true, support_diagnosis: true },
-      runtimes: [
-        { id: "claude_code", label: "Claude Code", available: true, delegation: true, note: "" },
-        { id: "codex", label: "Codex", available: true, delegation: true, note: "" },
-      ],
-      limits: { max_log_page: 200, max_diff_bytes: 4000, max_goal_chars: 8000, event_retention: this.retention },
-      server_time: this.iso(),
+      computer: { host_id: "mock-pc", name: "데모 컴퓨터 (목업)", os: "mock", app_version: "0.0.0-mock", running_sessions: this.runs.filter((r) => r.status === "running").length, server_time: this.iso() },
+      device: { id: dev.id, name: dev.name, permission: dev.permission, project_scope: "all" },
+      projects: this.projects.map((p) => {
+        const tasks = this.tasks.filter((t) => t.project_id === p.id);
+        const runs = this.runs.filter((r) => r.project_id === p.id);
+        const by: Record<string, number> = {};
+        for (const t of tasks) by[t.status] = (by[t.status] ?? 0) + 1;
+        const mgr = this.placements.find((x) => x.id === p.manager_placement_id);
+        return {
+          id: p.id,
+          name: p.name,
+          description: p.description,
+          manager: mgr ? { id: mgr.id, name: mgr.name, runtime: mgr.runtime } : null,
+          manager_busy: runs.some((r) => r.kind === "manager_turn" && active(r.status)),
+          manager_hold: p.manager_hold,
+          tasks_by_status: by,
+          active_runs: runs.filter((r) => active(r.status)).length,
+          open_questions: runs.reduce((n, r) => n + r.questions.filter((x) => x.answer === null).length, 0),
+          needs_approval: tasks.filter((t) => t.status === "needs_approval").length,
+        };
+      }),
+      cursor: this.cursor(),
     };
   }
 
-  board(projectId: string): Board {
-    const project = this.projects.find((p) => p.id === projectId);
-    if (!project) throw new HttpErr(404, "not_found", "project");
+  project(pid: string): WireProject {
+    const p = this.projects.find((x) => x.id === pid);
+    if (!p) throw new HttpErr(404, "not_found", "프로젝트를 찾을 수 없습니다");
+    const cursor = this.cursor();
+    const runs = this.runs.filter((r) => r.project_id === pid);
     return {
-      cursor: String(this.seq),
-      generated_at: this.iso(),
-      project,
-      placements: this.placements.filter((p) => p.project_id === projectId),
-      tasks: this.tasks.filter((t) => t.project_id === projectId),
-      runs: this.runs.filter((r) => r.project_id === projectId),
-      attention: this.attention.filter((a) => a.project_id === projectId),
+      project: { id: p.id, name: p.name, description: p.description, default_runtime: "claude_code", manager_placement_id: p.manager_placement_id, manager_hold: p.manager_hold, git_root: null },
+      manager_busy: runs.some((r) => r.kind === "manager_turn" && active(r.status)),
+      placements: this.placements.filter((x) => x.project_id === pid).map(({ project_id: _, ...x }) => x),
+      tasks: this.tasks.filter((t) => t.project_id === pid).map(({ project_id: _, ...t }) => ({ ...t, version: { current_run_id: t.current_run_id, updated_at: t.updated_at } })),
+      runs: runs.map(({ project_id: _, ...r }) => ({ ...r, questions: r.questions.map((x) => ({ ...x })) })),
+      omitted_runs: 0,
+      inbox: this.inbox.filter((d) => d.project_id === pid).map(({ project_id: _, ...d }) => d),
+      cursor,
     };
   }
 
-  private eventPage(cursor: string) {
-    const c = Number(cursor);
-    const oldest = this.events[0]?.seq ?? this.seq + 1;
-    if (!Number.isFinite(c) || c > this.seq || (c < oldest - 1 && this.events.length > 0))
-      return { events: [], next_cursor: String(this.seq), reset: true };
-    const events = this.events.filter((e) => e.seq > c);
-    return { events, next_cursor: String(this.seq), reset: false };
-  }
-
-  private logPage(runId: string, q: URLSearchParams) {
-    const run = this.runs.find((r) => r.id === runId);
-    if (!run) throw new HttpErr(404, "not_found", "run");
-    const all = this.logs.get(runId) ?? [];
-    const limit = Math.min(Number(q.get("limit") ?? 100), 200);
-    let lines: LogLine[];
-    if (q.has("after")) lines = all.filter((l) => l.seq > Number(q.get("after"))).slice(0, limit);
-    else if (q.has("before")) lines = all.filter((l) => l.seq < Number(q.get("before"))).slice(-limit);
-    else lines = all.slice(-limit);
-    const first = lines[0]?.seq ?? 0;
+  private log(rid: string, q: URLSearchParams) {
+    const r = this.runs.find((x) => x.id === rid);
+    if (!r) throw new HttpErr(404, "not_found", "실행을 찾을 수 없습니다");
+    if (!r.session_id) return { run_id: rid, available: false, note: "실행 세션이 없습니다", events: [] };
+    const limit = Math.min(Math.max(Number(q.get("limit") ?? 50), 1), 100);
+    const before = q.get("before");
+    const newestFirst = [...(this.logs.get(rid) ?? [])].reverse().filter((e) => !before || e.at < before);
+    const page = newestFirst.slice(0, limit);
     return {
-      run_id: runId,
-      lines,
-      first_seq: first,
-      last_seq: lines[lines.length - 1]?.seq ?? (q.has("after") ? Number(q.get("after")) : 0),
-      has_more_before: all.length > 0 && first > all[0].seq,
-      gap: false,
-      live: run.status === "running" || run.status === "starting",
-      retention: "memory",
+      run_id: rid,
+      session_id: r.session_id,
+      events: page.reverse(),
+      stored_events: this.logs.get(rid)?.length ?? 0,
+      older_available: page.length === limit,
+      retention: "이벤트는 설정한 보존 기간 동안만 남습니다",
+      output_tail: q.get("tail") === "1" ? { available: true, truncated: false, text: `$ ${r.agent} 출력 (목업)\n…마지막 출력 줄` } : null,
     };
   }
 
-  private resultView(runId: string) {
-    const run = this.runs.find((r) => r.id === runId);
-    if (!run) throw new HttpErr(404, "not_found", "run");
-    const done = run.status === "completed" || run.status === "failed";
-    return {
-      run_id: runId,
-      task_id: run.task_id,
-      status: run.status,
-      result: done
-        ? {
-            reported: true,
-            outcome: run.status === "completed" ? "success" : "failed",
-            summary: run.status === "completed" ? "로그인 폼 검증 로직을 추가하고 테스트를 작성했습니다. (목업)" : "테스트 2개가 실패했습니다. (목업)",
-            changed_files: [
-              { status: "M", path: "src/auth/login.ts" },
-              { status: "A", path: "src/auth/login.test.ts" },
-            ],
-            verification: [
-              { command: "npm test", result: run.status === "completed" ? "12 passed" : "10 passed, 2 failed", passed: run.status === "completed" },
-            ],
-            remaining_issues: run.status === "completed" ? ["E2E 테스트는 실행하지 않음"] : ["비밀번호 길이 검증 실패"],
-            collected: { exit_code: run.exit_code, commits: [], tool_failures: run.status === "failed" ? 2 : 0, runtime_error: false },
-          }
-        : null,
-      diagnosis:
-        run.status === "failed"
-          ? { summary: "테스트 기대값과 구현이 다릅니다. (목업 진단)", evidence: ["login.test.ts:42 expected 8, got 6"], suggestions: ["최소 길이 상수를 확인하고 재시도"] }
-          : null,
-    };
+  private cursor() {
+    return `${this.epoch}.${this.seq}`;
   }
 
-  private diffChunk(runId: string, q: URLSearchParams) {
-    const path = q.get("path") ?? "";
-    const full =
-      `--- a/${path}\n+++ b/${path}\n@@ -1,6 +1,14 @@\n import { api } from "../api";\n-export function login(u, p) {\n+export function login(u: string, p: string) {\n+  if (p.length < 8) throw new Error("password too short");\n   return api.post("/login", { u, p });\n }\n` +
-      Array.from({ length: 120 }, (_, i) => `+// line ${i + 1} (목업 diff)`).join("\n");
-    const offset = Number(q.get("offset") ?? 0);
-    const max = 4000;
-    const text = full.slice(offset, offset + max);
-    const next = offset + max < full.length ? offset + max : null;
-    return { run_id: runId, path, text, offset, next_offset: next, total_bytes: full.length };
+  private since(cursor: string | null): WireFeed {
+    const now = this.cursor();
+    const m = cursor?.match(/^(.+)\.(\d+)$/);
+    if (!m || m[1] !== this.epoch || Number(m[2]) > this.seq) return { cursor: now, resync: true, items: [] };
+    const seq = Number(m[2]);
+    const oldest = this.feed[0]?.seq ?? this.seq + 1;
+    if (seq + 1 < oldest && seq < this.seq) return { cursor: now, resync: true, items: [] };
+    return { cursor: now, resync: false, items: this.feed.filter((i) => i.seq > seq) };
   }
 
-  // ---------------- requests ----------------
+  private push(projectId: string | null) {
+    this.feed.push({ seq: ++this.seq, at: this.iso(), kind: "project", project_id: projectId, id: null, state: null });
+    if (this.feed.length > this.retention) this.feed.splice(0, this.feed.length - this.retention);
+  }
 
-  private submit(req: RemoteRequest): RequestStatus {
-    const hash = stableHash({ kind: req.kind, project_id: req.project_id, expected_version: req.expected_version, body: req.body });
-    const prev = this.requests.get(req.request_id);
-    if (prev) {
-      if (prev.hash !== hash) throw new HttpErr(409, "request_id_conflict", "request_id reused with another body");
-      return prev.status;
+  // ---------------- writes ----------------
+
+  private write(dev: Device, action: string, target: string, body: Record<string, unknown>, f: () => Record<string, unknown>) {
+    if (dev.permission !== "operate") throw new HttpErr(403, "forbidden", "이 기기는 조회 전용입니다");
+    const rid = typeof body.request_id === "string" ? body.request_id : "";
+    if (!/^[A-Za-z0-9_-]{8,100}$/.test(rid)) throw new HttpErr(400, "bad_request", "request_id(8–100자, 영문·숫자·-·_)가 필요합니다");
+    const { request_id: _, ...canon } = body;
+    const hash = `${action}\n${target}\n${stableStringify(canon)}`;
+    const key = `${dev.id}:${rid}`;
+    const old = this.requests.get(key);
+    if (old) {
+      if (old.hash !== hash) throw new HttpErr(409, "request_id_conflict", "같은 request_id로 다른 요청을 보냈습니다 — 새 요청에는 새 ID를 쓰세요");
+      return { status: old.status === "unknown" ? 202 : old.http, data: view(old) };
     }
-    if (!this.projects.some((p) => p.id === req.project_id)) throw new HttpErr(403, "forbidden_project", "project");
-    const st: RequestStatus = {
-      request_id: req.request_id,
-      kind: req.kind,
-      project_id: req.project_id,
-      state: "accepted",
-      reason: "컴퓨터가 요청을 접수했습니다",
-      error_code: null,
-      task_id: null,
-      run_id: null,
-      received_at: this.iso(),
-      updated_at: this.iso(),
-    };
+    const rec: Stored = { request_id: rid, action, target, status: "accepted", accepted: false, result: null, error: null, message: "", created_at: this.iso(), finished_at: null, hash, http: 202, device: dev.id };
+    this.requests.set(key, rec);
     try {
-      this.apply(req, st);
+      rec.result = f();
+      rec.status = "completed";
+      rec.accepted = true;
+      rec.http = 200;
+      rec.message = "접수되어 처리했습니다 — 실제 실행 결과는 작업·실행 상태로 확인하세요";
+      this.executions.set(key, (this.executions.get(key) ?? 0) + 1);
     } catch (e) {
       if (!(e instanceof HttpErr)) throw e;
-      // Rejections are recorded too, so a retry with the same id gets the same answer.
-      st.state = "rejected";
-      st.error_code = e.code;
-      st.reason = e.message;
-      this.requests.set(req.request_id, { hash, status: st });
-      throw e;
+      rec.status = "rejected";
+      rec.http = e.status;
+      rec.error = { code: e.code, message: e.message };
+      rec.message = e.message;
     }
-    this.requests.set(req.request_id, { hash, status: st });
-    this.executions.set(req.request_id, (this.executions.get(req.request_id) ?? 0) + 1);
-    this.push({ type: "request.update", request: { ...st } });
-    return { ...st };
+    rec.finished_at = this.iso();
+    return { status: rec.http, data: view(rec) };
   }
 
-  private apply(req: RemoteRequest, st: RequestStatus) {
-    const b = req.body as Record<string, string | null>;
-    switch (req.kind) {
-      case "goal": {
-        const mgr = this.placements.find((p) => p.project_id === req.project_id && p.role === "manager" && !p.retired);
-        if (!mgr) throw new HttpErr(409, "not_supported", "프로젝트에 관리 AI가 없습니다");
-        const run = this.newRun(req.project_id, null, mgr.id, "manager_turn", null);
-        st.run_id = run.id;
-        st.reason = "관리 AI inbox에 전달됨";
-        return;
-      }
-      case "start_task": {
-        const task = this.newTask(req.project_id, b.title ?? "", b.instructions ?? "", b.placement_id ?? null, b.parent_task_id ?? null);
-        const run = this.newRun(req.project_id, task.id, b.placement_id ?? "", "task", null);
-        task.current_run_id = run.id;
-        task.status = "running";
-        this.bumpTask(task);
-        st.task_id = task.id;
-        st.run_id = run.id;
-        return;
-      }
-      case "stop": {
-        const run = this.runs.find((r) => r.id === b.run_id);
-        if (!run) throw new HttpErr(404, "not_found", "run");
-        this.checkVersion(run.version, req.expected_version);
-        if (!run.controls.stop) throw new HttpErr(409, "not_supported", run.controls.reason ?? "중지할 수 없는 실행입니다");
-        run.status = "cancelled";
-        run.status_reason = "원격 요청으로 중지";
-        run.ended_at = this.iso();
-        run.controls = { stop: false, retry: false, answer: false, reason: "종료된 실행" };
-        this.bumpRun(run);
-        const task = this.tasks.find((t) => t.id === run.task_id);
-        if (task) {
-          task.status = "cancelled";
-          task.controls = { stop: false, retry: true, answer: false, reason: null };
-          this.bumpTask(task);
-        }
-        st.state = "completed";
-        st.run_id = run.id;
-        st.reason = "실행이 중지됐습니다";
-        return;
-      }
-      case "retry": {
-        const task = this.tasks.find((t) => t.id === b.task_id);
-        if (!task) throw new HttpErr(404, "not_found", "task");
-        this.checkVersion(task.version, req.expected_version);
-        if (!task.controls.retry) throw new HttpErr(409, "not_supported", task.controls.reason ?? "재시도할 수 없습니다");
-        const run = this.newRun(task.project_id, task.id, task.placement_id ?? "", "task", null);
-        task.attempts++;
-        task.current_run_id = run.id;
-        task.status = "running";
-        task.controls = { stop: true, retry: false, answer: false, reason: null };
-        this.bumpTask(task);
-        for (const a of this.attention.filter((x) => x.task_id === task.id && x.kind === "failure")) this.removeAttention(a);
-        st.task_id = task.id;
-        st.run_id = run.id;
-        return;
-      }
-      case "answer":
-      case "approve":
-      case "deny": {
-        const item = this.attention.find((a) => a.id === b.attention_id);
-        if (!item) throw new HttpErr(409, "already_handled", "이미 처리됐거나 만료된 요청입니다");
-        if (item.expires_at && Date.parse(item.expires_at) < this.now().getTime())
-          throw new HttpErr(409, "already_handled", "만료된 요청입니다");
-        this.checkVersion(item.version, req.expected_version);
-        this.removeAttention(item);
-        const task = this.tasks.find((t) => t.id === item.task_id);
-        if (task) {
-          task.status = req.kind === "deny" ? "cancelled" : "running";
-          this.bumpTask(task);
-        }
-        st.state = "completed";
-        st.task_id = item.task_id;
-        st.run_id = item.run_id;
-        st.reason = req.kind === "answer" ? "답변이 전달됐습니다" : req.kind === "approve" ? "승인됐습니다" : "거부됐습니다";
-        return;
-      }
+  private sendGoal(pid: string, b: Record<string, unknown>) {
+    const p = this.projectOr404(pid);
+    if (!b.text) throw new HttpErr(400, "bad_request", "text가 필요합니다");
+    const d: MockComputer["inbox"][number] = { id: `dlv${++this.idn}`, project_id: pid, kind: "message", task_id: null, run_id: null, text: String(b.text), from_user: true, dead: false, created_at: this.iso(), consumed_by: null, consumed_at: null };
+    this.inbox.push(d);
+    // The supervisor starts a manager turn that consumes it.
+    if (p.manager_placement_id) {
+      const run = this.newRun(pid, null, p.manager_placement_id, "manager_turn");
+      d.consumed_by = run.id;
     }
+    this.push(pid);
+    return { delivery_id: d.id, note: "관리 AI inbox에 전달했습니다. 관리 AI 턴은 Supervisor가 시작합니다" };
   }
 
-  private checkVersion(current: number, expected: number | null) {
-    if (expected !== null && expected !== current)
-      throw new HttpErr(409, "stale_version", `상태가 바뀌었습니다 (본 버전 ${expected}, 현재 ${current})`);
+  private createTask(pid: string, b: Record<string, unknown>) {
+    this.projectOr404(pid);
+    const pl = this.placements.find((x) => x.id === b.placement_id);
+    if (!b.placement_id) throw new HttpErr(400, "bad_request", "placement_id(등록된 작업자)가 필요합니다");
+    if (!pl) throw new HttpErr(404, "not_found", "작업자를 찾을 수 없습니다");
+    if (pl.project_id !== pid || pl.role !== "worker" || pl.retired) throw new HttpErr(422, "rejected", "이 프로젝트에 배치된 작업자가 아닙니다");
+    const t = this.newTask(pid, String(b.title ?? ""), String(b.instructions ?? ""), pl.id, (b.parent_task_id as string) ?? null, "user");
+    const run = this.newRun(pid, t.id, pl.id, "task");
+    t.current_run_id = run.id;
+    t.status = "running";
+    this.push(pid);
+    return { task_id: t.id, status: t.status };
+  }
+
+  private approve(tid: string) {
+    const t = this.taskOr404(tid);
+    if (t.status !== "needs_approval") throw new HttpErr(409, "already_handled", `승인 대기 상태가 아닙니다 (현재 ${t.status})`);
+    t.status = "pending";
+    this.touch(t);
+    return { task_id: t.id, status: t.status };
+  }
+
+  private checkVersion(t: Task, b: Record<string, unknown>) {
+    if (!("expected_run_id" in b)) throw new HttpErr(400, "bad_request", "expected_run_id(조회한 작업의 current_run_id, 없으면 null)가 필요합니다");
+    if ((b.expected_run_id ?? null) !== t.current_run_id)
+      throw new HttpErr(409, "stale_state", "그사이 작업의 실행이 바뀌었습니다 — 새로 조회한 뒤 다시 요청하세요", { status: t.status, current_run_id: t.current_run_id, updated_at: t.updated_at });
+  }
+
+  private cancel(tid: string, b: Record<string, unknown>) {
+    const t = this.taskOr404(tid);
+    this.checkVersion(t, b);
+    if (["completed", "failed", "cancelled"].includes(t.status)) throw new HttpErr(409, "already_handled", `이미 종료된 작업입니다 (${t.status})`);
+    const run = this.runs.find((r) => r.id === t.current_run_id);
+    if (run && active(run.status)) this.endRun(run, "cancelled");
+    t.status = "cancelled";
+    t.status_reason = String(b.reason ?? "핸드폰에서 취소");
+    t.ended_at = this.iso();
+    this.touch(t);
+    return { cancelled: [t.id], stopped_runs: run ? [run.id] : [], kept: [], already_finished: [] };
+  }
+
+  private retry(tid: string, b: Record<string, unknown>) {
+    const t = this.taskOr404(tid);
+    this.checkVersion(t, b);
+    if (!["failed", "cancelled", "unknown"].includes(t.status)) throw new HttpErr(422, "rejected", `재시도할 수 없는 상태입니다 (${t.status})`);
+    const run = this.newRun(t.project_id, t.id, t.placement_id ?? "", "task", t.current_run_id);
+    t.attempts++;
+    t.current_run_id = run.id;
+    t.status = "running";
+    this.touch(t);
+    return { task_id: t.id, status: t.status, note: "새 실행 시도가 대기열에 들어갔습니다" };
+  }
+
+  private answer(rid: string, b: Record<string, unknown>) {
+    const r = this.runs.find((x) => x.id === rid);
+    if (!r) throw new HttpErr(404, "not_found", "실행을 찾을 수 없습니다");
+    const q = r.questions.find((x) => x.id === b.question_id);
+    if (!q) throw new HttpErr(404, "not_found", "질문을 찾을 수 없습니다");
+    if (q.answer !== null) throw new HttpErr(409, "already_handled", "이미 답변한 질문입니다");
+    q.answer = String(b.answer ?? "");
+    q.answered_at = this.iso();
+    const t = this.tasks.find((x) => x.id === r.task_id);
+    if (t && t.status === "needs_input") {
+      t.status = "running";
+      this.touch(t);
+    } else this.push(r.project_id);
+    return { run_id: rid, question_id: q.id };
+  }
+
+  private stopManager(pid: string) {
+    this.projectOr404(pid);
+    const turns = this.runs.filter((r) => r.project_id === pid && r.kind === "manager_turn" && active(r.status));
+    for (const r of turns) this.endRun(r, "cancelled");
+    this.push(pid);
+    return { stopped_turns: turns.length };
   }
 
   // ---------------- simulation helpers (also used by tests) ----------------
 
-  /** Advance demo work: running runs emit logs and eventually finish. */
+  /** Advance demo work: starting runs start, running runs log and eventually finish. */
   tick() {
-    for (const run of this.runs) {
-      if (run.status === "starting") {
-        run.status = "running";
-        run.started_at = this.iso();
-        this.bumpRun(run);
+    for (const r of this.runs) {
+      if (r.status === "starting") {
+        r.status = "running";
+        r.started_at = this.iso();
+        this.push(r.project_id);
         continue;
       }
-      if (run.status !== "running") continue;
-      const lines = this.logs.get(run.id) ?? [];
-      this.appendLog(run.id, lines.length % 3 === 2 ? "stderr" : "agent", `[${run.id}] 단계 ${lines.length + 1} 진행 중 (목업)`);
-      if (run.session_kind === "managed" && lines.length > 12 && run.kind === "task") this.finishRun(run.id, "completed");
-      if (run.kind === "manager_turn" && lines.length > 6) this.finishRun(run.id, "completed");
+      if (r.status !== "running") continue;
+      const n = this.logs.get(r.id)?.length ?? 0;
+      this.appendLog(r.id, n % 4 === 3 ? "agent.tool.started" : "agent.message", n % 4 === 3 ? { command: `npm test (목업 ${n})` } : { text: `단계 ${n + 1} 진행 중 (목업)` });
+      if ((r.kind === "task" && n > 12) || (r.kind === "manager_turn" && n > 6)) this.finishRun(r.id, "completed");
     }
   }
 
   finishRun(runId: string, status: "completed" | "failed") {
-    const run = this.runs.find((r) => r.id === runId)!;
-    run.status = status;
-    run.ended_at = this.iso();
-    run.exit_code = status === "completed" ? 0 : 1;
-    run.has_result = true;
-    run.controls = { stop: false, retry: false, answer: false, reason: "종료된 실행" };
-    this.bumpRun(run);
-    const task = this.tasks.find((t) => t.id === run.task_id);
-    if (task) {
-      task.status = status;
-      task.ended_at = this.iso();
-      task.controls = { stop: false, retry: status === "failed", answer: false, reason: null };
-      this.bumpTask(task);
-      if (status === "failed")
-        this.addAttention({ kind: "failure", project_id: task.project_id, task_id: task.id, run_id: run.id, title: `실패: ${task.title}`, text: "테스트가 실패했습니다", scope: null, actions: ["retry", "open"] });
-    }
-    for (const r of this.requests.values())
-      if (r.status.run_id === runId && r.status.state !== "completed") {
-        r.status = { ...r.status, state: status === "completed" ? "completed" : "failed", reason: status === "completed" ? "실행 완료" : "실행 실패", updated_at: this.iso() };
-        this.push({ type: "request.update", request: { ...r.status } });
-      }
+    const r = this.runs.find((x) => x.id === runId)!;
+    this.endRun(r, status);
+    r.exit_code = status === "completed" ? 0 : 1;
+    r.ai_report = {
+      outcome: status === "completed" ? "success" : "failed",
+      summary: status === "completed" ? "요청한 변경을 구현하고 테스트를 실행했습니다. (목업)" : "테스트 2개가 실패했습니다. (목업)",
+      artifacts: [],
+      changed_files: ["src/auth/login.ts", "src/auth/login.test.ts"],
+      verification: [{ command: "npm test", result: status === "completed" ? "12 passed" : "10 passed, 2 failed", passed: status === "completed" }],
+      remaining_issues: status === "completed" ? ["E2E 테스트는 실행하지 않음"] : ["비밀번호 길이 검증 실패"],
+    };
+    r.collected = {
+      exit_code: r.exit_code,
+      session_state: status === "completed" ? "COMPLETED" : "FAILED",
+      runtime_error: false,
+      changed_files: [
+        { status: "M", path: "src/auth/login.ts" },
+        { status: "A", path: "src/auth/login.test.ts" },
+      ],
+      commits: [],
+      tool_calls: 14,
+      tool_failures: status === "failed" ? 2 : 0,
+      commands: [{ command: "npm test", result: status === "completed" ? "exit 0" : "exit 1", passed: status === "completed" }],
+      final_text: null,
+    };
+    const t = this.tasks.find((x) => x.id === r.task_id);
+    if (t) {
+      t.status = status;
+      t.ended_at = this.iso();
+      t.status_reason = status === "failed" ? "검증 실패" : "";
+      this.touch(t);
+    } else this.push(r.project_id);
   }
 
-  /** Simulates an action done on the desktop (concurrent operator). */
-  bumpTaskExternally(taskId: string, status: Task["status"]) {
+  /** An operator on the desktop retried the task meanwhile (new current run). */
+  retryOnDesktop(taskId: string) {
     const t = this.tasks.find((x) => x.id === taskId)!;
-    t.status = status;
-    this.bumpTask(t);
+    const run = this.newRun(t.project_id, t.id, t.placement_id ?? "", "task", t.current_run_id);
+    t.current_run_id = run.id;
+    t.attempts++;
+    t.status = "running";
+    this.touch(t);
+  }
+
+  /** The supervisor announces it is going away (shutdown / remote_off / restart), then stops answering. */
+  announceOffline(state: "shutdown" | "remote_off" | "restart") {
+    this.feed.push({ seq: ++this.seq, at: this.iso(), kind: "offline", project_id: null, id: null, state });
+    this.goingDown = true;
   }
 
   revokeAll() {
     for (const d of this.devices) d.revoked = true;
-    for (const d of this.devices) this.push({ type: "device.revoked", device_id: d.id });
   }
 
-  appendLog(runId: string, stream: LogLine["stream"], text: string) {
-    const lines = this.logs.get(runId) ?? [];
-    lines.push({ seq: (lines[lines.length - 1]?.seq ?? 0) + 1, t: this.iso(), stream, text });
-    this.logs.set(runId, lines);
+  /** Supervisor restart: new feed epoch, every cursor answers resync. */
+  restart() {
+    this.epoch = `e${++this.idn}`;
+    this.feed = [];
+    this.seq = 0;
   }
 
-  addAttention(a: Omit<AttentionItem, "id" | "created_at" | "expires_at" | "version"> & { expires_at?: string | null }) {
-    const item: AttentionItem = { ...a, id: `att-${++this.idn}`, created_at: this.iso(), expires_at: a.expires_at ?? null, version: 1 };
-    this.attention.push(item);
-    this.push({ type: "attention.upsert", item });
-    this.refreshCounts(item.project_id);
-    return item;
+  appendLog(runId: string, type: string, payload: Record<string, unknown>) {
+    const l = this.logs.get(runId) ?? [];
+    // Strictly increasing timestamps so `before` paging is exact.
+    const at = new Date(this.now().getTime() + l.length).toISOString();
+    l.push({ event_id: `${runId}-ev${l.length + 1}`, type, at, payload });
+    this.logs.set(runId, l);
   }
 
-  private removeAttention(a: AttentionItem) {
-    this.attention.splice(this.attention.indexOf(a), 1);
-    this.push({ type: "attention.removed", project_id: a.project_id, id: a.id, version: a.version + 1 });
-    this.refreshCounts(a.project_id);
+  private endRun(r: Run, status: string) {
+    r.status = status;
+    r.ended_at = this.iso();
+    this.push(r.project_id);
   }
 
-  private newTask(projectId: string, title: string, instructions: string, placementId: string | null, parent: string | null): Task {
+  private newTask(pid: string, title: string, instructions: string, placementId: string | null, parent: string | null, by: string): Task {
     const t: Task = {
-      id: `task-${++this.idn}`,
-      project_id: projectId,
-      parent_task_id: parent,
-      depends_on: [],
-      placement_id: placementId,
-      title,
-      instructions,
-      acceptance: "",
-      constraints: "",
-      status: "pending",
-      status_reason: "",
-      created_by: "user",
-      attempts: 1,
-      current_run_id: null,
-      created_at: this.iso(),
-      updated_at: this.iso(),
-      started_at: null,
-      ended_at: null,
-      controls: { stop: false, retry: false, answer: false, reason: null },
-      version: 0,
+      id: `task${++this.idn}`, project_id: pid, parent_task_id: parent, depends_on: [], placement_id: placementId, title, instructions, acceptance: "", constraints: "",
+      status: "pending", status_reason: "", created_by: by, isolation: "worktree", branch: null, depth: 0, attempts: 1, current_run_id: null,
+      created_at: this.iso(), updated_at: this.iso(), started_at: null, ended_at: null,
     };
     this.tasks.push(t);
-    this.bumpTask(t);
+    this.push(pid);
     return t;
   }
 
-  private newRun(projectId: string, taskId: string | null, placementId: string, kind: Run["kind"], parent: string | null, sessionKind: Run["session_kind"] = "managed"): Run {
+  private newRun(pid: string, taskId: string | null, placementId: string, kind: Run["kind"], previous: string | null = null): Run {
+    const pl = this.placements.find((x) => x.id === placementId);
     const r: Run = {
-      id: `run-${++this.idn}`,
-      project_id: projectId,
-      kind,
-      task_id: taskId,
-      placement_id: placementId,
-      parent_run_id: parent,
-      attempt: 1,
-      session_kind: sessionKind,
-      status: "starting",
-      status_reason: "",
-      created_at: this.iso(),
-      started_at: null,
-      ended_at: null,
-      exit_code: null,
-      has_result: false,
-      controls:
-        sessionKind === "observed"
-          ? { stop: false, retry: false, answer: false, reason: "관찰 전용 세션은 AgentDock이 제어할 수 없습니다" }
-          : { stop: true, retry: false, answer: false, reason: null },
-      version: 0,
+      id: `run${++this.idn}`, project_id: pid, kind, task_id: taskId, placement_id: placementId, agent: pl?.name ?? "?", runtime: pl?.runtime ?? "claude_code",
+      attempt: this.runs.filter((x) => x.task_id === taskId && taskId).length + 1, previous_run_id: previous, trigger: "remote", status: "starting", status_reason: "",
+      exit_code: null, session_id: `sess-${this.idn}`, branch: null, created_at: this.iso(), started_at: null, ended_at: null, plan: [], questions: [], created_tasks: [],
+      ai_report: null, collected: null,
     };
     this.runs.push(r);
-    this.bumpRun(r);
+    this.push(pid);
     return r;
   }
 
-  private bumpTask(t: Task) {
-    t.version++;
-    t.updated_at = this.iso();
-    this.push({ type: "task.upsert", task: { ...t } });
-    this.refreshCounts(t.project_id);
+  private touch(t: Task) {
+    t.updated_at = new Date(Math.max(this.now().getTime(), Date.parse(t.updated_at) + 1)).toISOString();
+    this.push(t.project_id);
   }
 
-  private bumpRun(r: Run) {
-    r.version++;
-    this.push({ type: "run.upsert", run: { ...r } });
-    this.refreshCounts(r.project_id);
+  private projectOr404(pid: string) {
+    const p = this.projects.find((x) => x.id === pid);
+    if (!p) throw new HttpErr(404, "not_found", "프로젝트를 찾을 수 없습니다");
+    return p;
   }
 
-  private refreshCounts(projectId: string) {
-    const p = this.projects.find((x) => x.id === projectId);
-    if (!p) return;
-    const tasks = this.tasks.filter((t) => t.project_id === projectId);
-    const counts = {
-      running: tasks.filter((t) => t.status === "running").length,
-      failed: tasks.filter((t) => t.status === "failed").length,
-      attention: this.attention.filter((a) => a.project_id === projectId).length,
-      total: tasks.length,
-    };
-    const busy = this.runs.some((r) => r.project_id === projectId && r.kind === "manager_turn" && (r.status === "running" || r.status === "starting"));
-    if (JSON.stringify(counts) === JSON.stringify(p.counts) && p.manager?.busy === busy) return;
-    p.counts = counts;
-    if (p.manager) p.manager.busy = busy;
-    p.version++;
-    p.updated_at = this.iso();
-    this.push({ type: "project.upsert", project: { ...p, counts: { ...counts } } });
-  }
-
-  private push(e: Dist<RemoteEvent>) {
-    this.events.push({ ...e, seq: ++this.seq, at: this.iso() } as RemoteEvent);
-    if (this.events.length > this.retention) this.events.splice(0, this.events.length - this.retention);
+  private taskOr404(tid: string) {
+    const t = this.tasks.find((x) => x.id === tid);
+    if (!t) throw new HttpErr(404, "not_found", "작업을 찾을 수 없습니다");
+    return t;
   }
 
   private iso() {
@@ -574,18 +519,11 @@ export class MockComputer {
   // ---------------- demo data ----------------
 
   private seed() {
-    const mk = (id: string, name: string, description: string, mgr: string): ProjectSummary => ({
-      id,
-      name,
-      description,
-      manager: { placement_id: mgr, name: "메인 관리 AI", runtime: "claude_code", busy: false },
-      counts: { running: 0, failed: 0, attention: 0, total: 0 },
-      updated_at: this.iso(),
-      version: 1,
-    });
-    this.projects.push(mk("proj-web", "웹 서비스 리뉴얼", "로그인·결제 개편 (목업 데이터)", "pl-mgr-web"));
-    this.projects.push(mk("proj-ml", "학습 파이프라인", "모델 학습 자동화 (목업 데이터)", "pl-mgr-ml"));
-    const pl = (id: string, project_id: string, role: Placement["role"], name: string, runtime: string): Placement => ({
+    this.projects.push(
+      { id: "proj-web", name: "웹 서비스 리뉴얼", description: "로그인·결제 개편 (목업 데이터)", manager_placement_id: "pl-mgr-web", manager_hold: null },
+      { id: "proj-ml", name: "학습 파이프라인", description: "모델 학습 자동화 (목업 데이터)", manager_placement_id: "pl-mgr-ml", manager_hold: null },
+    );
+    const pl = (id: string, project_id: string, role: "manager" | "worker", name: string, runtime: string): Placement => ({
       id, project_id, role, name, role_description: role === "manager" ? "작업 분배와 검토" : "구현 담당", runtime, model: null, generic: false, retired: false,
     });
     this.placements.push(
@@ -594,53 +532,49 @@ export class MockComputer {
       pl("pl-be", "proj-web", "worker", "백엔드 작업자", "codex"),
       pl("pl-mgr-ml", "proj-ml", "manager", "메인 관리 AI", "codex"),
     );
-
-    const root = this.newTask("proj-web", "로그인 개편", "로그인 화면과 API를 개편", "pl-mgr-web", null);
-    root.created_by = "user";
-    const fe = this.newTask("proj-web", "로그인 폼 검증", "비밀번호 최소 8자 검증 추가", "pl-fe", root.id);
-    fe.created_by = "manager";
-    const feRun = this.newRun("proj-web", fe.id, "pl-fe", "task", null);
+    const root = this.newTask("proj-web", "로그인 개편", "로그인 화면과 API를 개편", "pl-mgr-web", null, "user");
+    root.status = "running";
+    const fe = this.newTask("proj-web", "로그인 폼 검증", "비밀번호 최소 8자 검증 추가", "pl-fe", root.id, "manager");
+    const feRun = this.newRun("proj-web", fe.id, "pl-fe", "task");
     feRun.status = "running";
     feRun.started_at = this.iso();
     fe.current_run_id = feRun.id;
     fe.status = "running";
-    fe.controls = { stop: true, retry: false, answer: false, reason: null };
-    this.bumpTask(fe);
-    const sub = this.newRun("proj-web", fe.id, "pl-fe", "task", feRun.id, "observed");
-    sub.status = "running";
-    sub.status_reason = "서브에이전트 (관찰 전용)";
-    for (let i = 0; i < 40; i++) this.appendLog(feRun.id, i % 7 === 6 ? "stderr" : "agent", `로그 ${i + 1}: 파일 분석 중 (목업)`);
+    for (let i = 0; i < 130; i++) this.appendLog(feRun.id, i % 9 === 8 ? "agent.error" : "agent.message", { text: `로그 ${i + 1}: 파일 분석 중 (목업)` });
+    const sub = this.newTask("proj-web", "폼 컴포넌트 테스트 작성", "서브에이전트가 만든 하위 작업", "pl-fe", fe.id, "agent");
+    sub.status = "pending";
 
-    const be = this.newTask("proj-web", "로그인 API 오류 코드 정리", "401/403 구분", "pl-be", root.id);
-    const beRun = this.newRun("proj-web", be.id, "pl-be", "task", null);
+    const be = this.newTask("proj-web", "로그인 API 오류 코드 정리", "401/403 구분", "pl-be", root.id, "manager");
+    const beRun = this.newRun("proj-web", be.id, "pl-be", "task");
     be.current_run_id = beRun.id;
-    for (let i = 0; i < 8; i++) this.appendLog(beRun.id, "agent", `테스트 실행 ${i + 1} (목업)`);
+    for (let i = 0; i < 8; i++) this.appendLog(beRun.id, "agent.message", { text: `테스트 실행 ${i + 1} (목업)` });
     this.finishRun(beRun.id, "failed");
 
-    const q = this.newTask("proj-web", "세션 만료 정책", "세션 유지 시간 결정", "pl-mgr-web", root.id);
-    q.status = "needs_input";
-    this.bumpTask(q);
-    this.addAttention({ kind: "question", project_id: "proj-web", task_id: q.id, run_id: null, title: "세션 유지 시간", text: "로그인 세션을 며칠 유지할까요? (목업 질문)", scope: null, actions: ["answer", "open"] });
-    const ap = this.newTask("proj-web", "DB 마이그레이션 실행", "users 테이블 컬럼 추가", "pl-be", root.id);
-    ap.status = "needs_approval";
-    this.bumpTask(ap);
-    this.addAttention({ kind: "approval", project_id: "proj-web", task_id: ap.id, run_id: null, title: "마이그레이션 승인", text: "개발 DB에 users.password_changed_at 컬럼을 추가합니다. (목업)", scope: "개발 DB 스키마 변경 1건", actions: ["approve", "deny", "open"] });
+    const qt = this.newTask("proj-web", "세션 만료 정책", "세션 유지 시간 결정", "pl-be", root.id, "manager");
+    const qRun = this.newRun("proj-web", qt.id, "pl-be", "task");
+    qRun.status = "running";
+    qt.current_run_id = qRun.id;
+    qt.status = "needs_input";
+    const question: WireQuestion = { id: "q1", text: "로그인 세션을 며칠 유지할까요? (목업 질문)", asked_at: this.iso(), answer: null, answered_at: null };
+    qRun.questions.push(question);
 
-    const ml = this.newTask("proj-ml", "데이터 전처리", "결측치 정리", null, null);
+    const ap = this.newTask("proj-web", "DB 마이그레이션 실행", "개발 DB에 users.password_changed_at 컬럼 추가 (목업)", "pl-be", root.id, "manager");
+    ap.status = "needs_approval";
+
+    const ml = this.newTask("proj-ml", "데이터 전처리", "결측치 정리", null, null, "user");
     ml.status = "completed";
-    this.bumpTask(ml);
   }
 }
 
-export function stableHash(v: unknown): string {
-  const s = stableStringify(v);
-  let h = 2166136261;
-  for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619) >>> 0;
-  return `${h.toString(16)}:${s.length}`;
+const active = (s: string) => s === "starting" || s === "running";
+
+function view(r: Stored): WireRequest {
+  const { hash: _h, http: _s, device: _d, ...v } = r;
+  return { ...v };
 }
 
 export function stableStringify(v: unknown): string {
-  if (v === null || typeof v !== "object") return JSON.stringify(v);
+  if (v === null || typeof v !== "object") return JSON.stringify(v) ?? "null";
   if (Array.isArray(v)) return `[${v.map(stableStringify).join(",")}]`;
   const o = v as Record<string, unknown>;
   return `{${Object.keys(o)

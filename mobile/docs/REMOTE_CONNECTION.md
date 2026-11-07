@@ -1,6 +1,6 @@
 # 핸드폰 ↔ AgentDock 원격 연결 설계 초안
 
-이 문서는 향후 구현 계약입니다. 현재 제공되는 API나 완료된 기능을 의미하지 않습니다. 구체적인 엔드포인트·오류 코드·멱등 규칙은 [API_CONTRACT.md](API_CONTRACT.md), 플랫폼(PWA) 결정은 [PLATFORM.md](PLATFORM.md)에 있습니다. 모바일 클라이언트는 이 계약대로 구현돼 있으나 컴퓨터 측 API는 아직 없습니다(2026-11-08).
+초기 설계 초안입니다. 실제 엔드포인트·오류 코드·멱등 규칙은 컴퓨터 구현 문서 [desktop/docs/REMOTE_API.md](../../desktop/docs/REMOTE_API.md)가 기준이고, 모바일의 사용 방식은 [API_USAGE.md](API_USAGE.md), 플랫폼 결정과 실제 연결 차단 요인은 [PLATFORM.md](PLATFORM.md)에 있습니다(2026-11-08).
 
 ## 책임 분리
 

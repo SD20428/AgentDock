@@ -119,7 +119,7 @@ function ConnectionBanner() {
   const cached = data.receivedAt ? `마지막 수신 ${relTime(data.receivedAt)}` : "수신한 데이터 없음";
   const mock = rec.mock ? <div className="banner mock">목업 컴퓨터입니다. 표시되는 데이터와 실행은 실제가 아닙니다.</div> : null;
   if (conn.status === "online") return mock;
-  const fatal = conn.status === "auth_failed" || conn.status === "revoked" || conn.status === "unsupported" || conn.status === "remote_disabled";
+  const fatal = conn.status === "auth_failed" || conn.status === "revoked" || conn.status === "unsupported" || conn.status === "insecure";
   const label: Record<string, string> = {
     idle: "연결 대기",
     connecting: "연결 중…",
@@ -127,7 +127,7 @@ function ConnectionBanner() {
     auth_failed: "인증 실패",
     revoked: "이 기기의 등록이 취소됨",
     unsupported: "버전 불일치",
-    remote_disabled: "컴퓨터의 원격 연결이 꺼져 있음",
+    insecure: "이 실행 환경에서는 안전하게 연결할 수 없음",
   };
   return (
     <>
@@ -149,9 +149,9 @@ function ConnectionBanner() {
 
 function Tabs({ current }: { current: Tab }) {
   const nav = useNav();
-  const attention = useAppState((s) => s.data.attention);
+  const projects = useAppState((s) => s.data.projects);
   const pending = useAppState((s) => s.pending);
-  const nAtt = Object.keys(attention).length;
+  const nAtt = Object.values(projects).reduce((n, p) => n + p.counts.attention, 0);
   const nUnknown = pending.filter((p) => p.phase === "unknown" || p.phase === "not_received").length;
   const items: [Tab, string, number][] = [
     ["projects", "프로젝트", 0],
@@ -179,7 +179,7 @@ function Notices() {
   return (
     <div className="notice" role="status">
       <div className="card row">
-        <div className={`grow ${n.kind === "error" ? "" : ""}`} style={{ color: n.kind === "error" ? "var(--bad)" : undefined }}>{n.text}</div>
+        <div className="grow" style={{ color: n.kind === "error" ? "var(--bad)" : undefined }}>{n.text}</div>
         <button className="btn small" onClick={() => store.dismissNotice(n.id)}>닫기</button>
       </div>
     </div>

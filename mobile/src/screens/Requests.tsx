@@ -6,11 +6,11 @@ import { useAppState, useAppStore } from "../state/useStore";
 const KIND: Record<string, string> = {
   goal: "목표 전달",
   start_task: "작업 시작",
-  stop: "중지",
+  cancel: "작업 취소",
   retry: "재시도",
   answer: "답변",
   approve: "승인",
-  deny: "거부",
+  stop_manager: "관리 AI 중지",
 };
 
 export function RequestsScreen() {

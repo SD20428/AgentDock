@@ -15,7 +15,8 @@ export function GoalScreen({ projectId }: { projectId: string }) {
   const [goal, setGoal] = useState(draft?.goal ?? "");
   const [acceptance, setAcceptance] = useState(draft?.acceptance ?? "");
   const [constraints, setConstraints] = useState(draft?.constraints ?? "");
-  const max = caps?.limits.max_goal_chars ?? 8000;
+  // Request bodies are limited to 64 KiB on the computer; keep text well below (UTF-8 Korean ≈ 3 bytes/char).
+  const max = Math.floor((caps?.limits.maxBodyBytes ?? 65536) / 3 / 3);
 
   // Drafts are kept locally (also offline) and never submitted automatically.
   useEffect(() => {
@@ -35,7 +36,7 @@ export function GoalScreen({ projectId }: { projectId: string }) {
         setAcceptance("");
         setConstraints("");
       }}
-      build={() => ({ kind: "goal", project_id: projectId, expected_version: null, body: { goal: goal.trim(), acceptance: acceptance.trim(), constraints: constraints.trim() } })}
+      build={() => ({ kind: "goal", project_id: projectId, body: { text: goal.trim(), acceptance: acceptance.trim(), constraints: constraints.trim() } })}
       summary={
         <>
           <dt>대상</dt>
@@ -67,7 +68,6 @@ export function StartTaskScreen({ projectId, parentTaskId }: { projectId: string
   const store = useAppStore();
   const project = useAppState((s) => s.data.projects[projectId]);
   const board = useAppState((s) => s.data.boards[projectId]);
-  const caps = useAppState((s) => s.caps);
   const [title, setTitle] = useState("");
   const [instructions, setInstructions] = useState("");
   const [acceptance, setAcceptance] = useState("");
@@ -81,17 +81,14 @@ export function StartTaskScreen({ projectId, parentTaskId }: { projectId: string
 
   if (!project) return <Empty>프로젝트를 찾을 수 없습니다.</Empty>;
   if (!board) return <Empty>작업자 목록을 불러오는 중…</Empty>;
-  const runtimes = caps?.runtimes ?? [];
   const workers = board.placements.filter((p) => p.role === "worker" && !p.retired);
-  const usable = (runtime: string) => runtimes.find((r) => r.id === runtime);
   const chosen = workers.find((w) => w.id === placementId);
   const parent = parentTaskId ? board.tasks[parentTaskId] : null;
-  const rt = chosen ? usable(chosen.runtime) : undefined;
 
   return (
     <ComposeFlow
       projectId={projectId}
-      valid={!!title.trim() && !!instructions.trim() && !!chosen && !!rt?.available}
+      valid={!!title.trim() && !!instructions.trim() && !!chosen}
       onReset={() => {
         setTitle("");
         setInstructions("");
@@ -101,7 +98,6 @@ export function StartTaskScreen({ projectId, parentTaskId }: { projectId: string
       build={() => ({
         kind: "start_task",
         project_id: projectId,
-        expected_version: null,
         body: { title: title.trim(), instructions: instructions.trim(), acceptance: acceptance.trim(), constraints: constraints.trim(), placement_id: placementId, parent_task_id: parentTaskId },
       })}
       summary={
@@ -123,19 +119,16 @@ export function StartTaskScreen({ projectId, parentTaskId }: { projectId: string
         <span>작업자 (컴퓨터에 등록된 배치)</span>
         <select className="text" value={placementId} onChange={(e) => setPlacementId(e.target.value)}>
           <option value="">선택</option>
-          {workers.map((w) => {
-            const r = usable(w.runtime);
-            return (
-              <option key={w.id} value={w.id} disabled={!r?.available}>
-                {w.name} · {r?.label ?? w.runtime}{r?.available ? "" : " (사용 불가)"}
-              </option>
-            );
-          })}
+          {workers.map((w) => (
+            <option key={w.id} value={w.id}>
+              {w.name} · {w.runtime}{w.model ? ` · ${w.model}` : ""}
+            </option>
+          ))}
         </select>
       </label>
       {workers.length === 0 && <div className="small muted">이 프로젝트에 배치된 작업자가 없습니다. 컴퓨터에서 배치하거나 관리 AI에 목표를 전달하세요.</div>}
-      {chosen && rt && !rt.available && <div className="small" style={{ color: "var(--bad)" }}>{rt.label}: {rt.note || "컴퓨터에서 사용할 수 없습니다"}</div>}
-      {chosen && <div className="small muted" style={{ marginBottom: 8 }}>{chosen.role_description}</div>}
+      {chosen && <div className="small muted">런타임 사용 가능 여부는 컴퓨터가 실행할 때 확인합니다(원격 API v1은 런타임 상태를 제공하지 않음).</div>}
+      {chosen && <div className="small muted" style={{ marginBottom: 8 }}>{chosen.roleDescription}</div>}
       <label className="field">
         <span>제목</span>
         <input className="text" value={title} onChange={(e) => setTitle(e.target.value)} />

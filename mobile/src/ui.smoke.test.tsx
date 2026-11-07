@@ -15,8 +15,8 @@ describe("screens render", async () => {
   await store.loadBoard("proj-web");
   store.stop();
   const m = mockComputer();
-  const task = m.tasks.find((t) => t.status === "running")!;
-  const run = m.runs.find((r) => r.session_kind === "observed")!;
+  const task = m.tasks.find((t) => t.status === "running" && t.current_run_id)!;
+  const run = m.runs.find((r) => r.id === task.current_run_id)!;
   const failedRun = m.runs.find((r) => r.status === "failed")!;
   const nav = { push() {}, back() {}, tab() {} };
   const routes: Route[] = [

@@ -19,7 +19,7 @@ export function ProjectsScreen() {
     return Object.values(projects)
       .filter((p) => !needle || p.name.toLowerCase().includes(needle) || p.description.toLowerCase().includes(needle))
       .filter((p) => filter === "all" || (filter === "running" ? p.counts.running > 0 : filter === "failed" ? p.counts.failed > 0 : p.counts.attention > 0))
-      .sort((a, b) => b.counts.attention - a.counts.attention || b.updated_at.localeCompare(a.updated_at));
+      .sort((a, b) => b.counts.attention - a.counts.attention || b.counts.running - a.counts.running || a.name.localeCompare(b.name));
   }, [projects, q, filter]);
 
   const totalAttention = Object.values(projects).reduce((n, p) => n + p.counts.attention, 0);
@@ -52,16 +52,17 @@ export function ProjectsScreen() {
         <div key={p.id} className="card tap" onClick={() => nav.push({ name: "project", projectId: p.id })}>
           <div className="row">
             <b className="grow ellipsis">{p.name}</b>
-            {p.counts.attention > 0 && <span className="chip warn">확인 {p.counts.attention}</span>}
+            {p.counts.questions > 0 && <span className="chip warn">질문 {p.counts.questions}</span>}
+            {p.counts.approvals > 0 && <span className="chip warn">승인 {p.counts.approvals}</span>}
           </div>
           {p.description && <div className="small muted ellipsis">{p.description}</div>}
           <div className="row wrap small" style={{ marginTop: 6 }}>
-            <span className="chip">{p.manager ? `${p.manager.name} · ${p.manager.runtime}${p.manager.busy ? " · 작업 중" : ""}` : "관리 AI 없음"}</span>
+            <span className="chip">{p.manager ? `${p.manager.name} · ${p.manager.runtime}${p.manager.busy ? " · 작업 중" : ""}${p.manager.hold ? " · 보류" : ""}` : "관리 AI 없음"}</span>
             <span className="chip info">실행 {p.counts.running}</span>
             <span className={`chip ${p.counts.failed ? "bad" : ""}`}>실패 {p.counts.failed}</span>
             <span className="chip">작업 {p.counts.total}</span>
           </div>
-          <div className="small muted" style={{ marginTop: 4 }}>갱신 {relTime(p.updated_at)}</div>
+          <div className="small muted" style={{ marginTop: 4 }}>수신 {relTime(p.receivedAt)}</div>
         </div>
       ))}
     </>
