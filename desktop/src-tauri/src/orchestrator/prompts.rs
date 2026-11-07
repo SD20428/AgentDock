@@ -64,7 +64,12 @@ fn task_line(t: &Task, names: &dyn Fn(&str) -> String) -> String {
         t.parent_task_id
             .as_deref()
             .map(|p| format!(", 상위 {p}"))
-            .unwrap_or_default(),
+            .unwrap_or_default()
+            + &if t.depends_on.is_empty() {
+                String::new()
+            } else {
+                format!(", 선행 {}", t.depends_on.join(" "))
+            },
         t.branch
             .as_deref()
             .map(|b| format!(", 브랜치 {b}"))
@@ -106,13 +111,61 @@ pub fn manager_turn(
             }
         }
     }
-    s.push_str("## 현재 작업 목록\n");
+    s.push_str(&task_context(inbox, tasks, names));
+    s
+}
+
+/// Task list for a manager turn, sized to what matters: every task that is
+/// not finished, every failed / unknown one, and the tasks this turn's inbox
+/// is about (with their parents and prerequisites) in full; the rest
+/// (completed / cancelled) as counts and a few recent titles. Relations
+/// (parent, prerequisites) stay on every listed line; `list_tasks` /
+/// `get_task_result` give the full picture on demand.
+pub fn task_context(inbox: &[Delivery], tasks: &[Task], names: &dyn Fn(&str) -> String) -> String {
+    use super::model::task_status as ts;
+    let mut s = String::from("## 현재 작업 목록\n");
     if tasks.is_empty() {
         s.push_str("(없음)\n");
+        return s;
     }
-    for t in tasks {
+    let mut relevant: std::collections::HashSet<&str> = inbox
+        .iter()
+        .filter_map(|d| d.task_id.as_deref())
+        .collect();
+    // Parents and prerequisites of the relevant tasks keep their context.
+    for _ in 0..3 {
+        let extra: Vec<&str> = tasks
+            .iter()
+            .filter(|t| relevant.contains(t.id.as_str()))
+            .flat_map(|t| {
+                t.parent_task_id
+                    .as_deref()
+                    .into_iter()
+                    .chain(t.depends_on.iter().map(String::as_str))
+            })
+            .collect();
+        relevant.extend(extra);
+    }
+    let full = |t: &Task| {
+        !matches!(t.status.as_str(), ts::COMPLETED | ts::CANCELLED) || relevant.contains(t.id.as_str())
+    };
+    let shown: Vec<&Task> = tasks.iter().filter(|t| full(t)).collect();
+    let rest: Vec<&Task> = tasks.iter().filter(|t| !full(t)).collect();
+    for t in &shown {
         s.push_str(&task_line(t, names));
         s.push('\n');
+    }
+    if !rest.is_empty() {
+        let done = rest.iter().filter(|t| t.status == ts::COMPLETED).count();
+        let cancelled = rest.len() - done;
+        s.push_str(&format!(
+            "- (그 밖에 완료 {done}개·취소 {cancelled}개는 생략 — 필요하면 list_tasks / get_task_result로 조회)\n"
+        ));
+        let mut recent: Vec<&&Task> = rest.iter().filter(|t| t.status == ts::COMPLETED).collect();
+        recent.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        for t in recent.into_iter().take(8) {
+            s.push_str(&format!("  - 완료 [{}] {}\n", t.id, t.title));
+        }
     }
     s
 }
@@ -286,4 +339,49 @@ pub fn result_text(t: &Task, run: &Run, assignee: &str) -> String {
         ));
     }
     s
+}
+
+#[cfg(test)]
+mod context_tests {
+    use super::*;
+
+    fn t(id: &str, status: &str, parent: Option<&str>, deps: &[&str]) -> Task {
+        Task {
+            id: id.into(),
+            title: format!("title {id}"),
+            status: status.into(),
+            parent_task_id: parent.map(str::to_string),
+            depends_on: deps.iter().map(|d| d.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn finished_tasks_are_summarised_but_relations_kept() {
+        let tasks = vec![
+            t("a", "completed", None, &[]),
+            t("b", "completed", None, &[]),
+            t("c", "running", Some("a"), &["b"]),
+            t("d", "failed", None, &[]),
+            t("e", "completed", None, &[]),
+            t("f", "cancelled", None, &[]),
+        ];
+        let inbox = vec![Delivery {
+            id: "result:r".into(),
+            kind: "result".into(),
+            task_id: Some("e".into()),
+            ..Default::default()
+        }];
+        let names = |x: &str| x.to_string();
+        let s = task_context(&inbox, &tasks, &names);
+        // Active, failed, the inbox's task and none of the unrelated finished ones in full.
+        assert!(s.contains("- [c] title c — running"));
+        assert!(s.contains("상위 a"));
+        assert!(s.contains("선행 b"));
+        assert!(s.contains("- [d] title d — failed"));
+        assert!(s.contains("- [e] title e — completed"));
+        assert!(!s.contains("- [f] title f"));
+        assert!(s.contains("취소 1개"));
+        assert!(task_context(&[], &[], &names).contains("(없음)"));
+    }
 }

@@ -57,6 +57,8 @@ pub struct Orchestrator {
     active: Mutex<HashMap<String, HashSet<String>>>,
 }
 
+const BUDGET_HOLD: &str = "프로젝트 예산에 도달했습니다";
+
 fn new_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
@@ -1496,6 +1498,27 @@ impl Orchestrator {
             }
         }
         let project = &self.project(&project.id)?;
+        // Budget (reported cost): no new runs once reached; running ones finish.
+        if let Some(reason) = Self::over_budget(project) {
+            if project.config.manager_hold.as_deref() != Some(reason.as_str()) {
+                let mut p = project.clone();
+                p.config.manager_hold = Some(reason);
+                self.save_config(&p)?;
+                self.notify(&project.id);
+            }
+            return Ok(());
+        } else if project
+            .config
+            .manager_hold
+            .as_deref()
+            .is_some_and(|h| h.starts_with(BUDGET_HOLD))
+        {
+            let mut p = project.clone();
+            p.config.manager_hold = None;
+            self.save_config(&p)?;
+            changed = true;
+        }
+        let project = &self.project(&project.id)?;
         // 2. Tasks.
         changed |= self.schedule_tasks(project)?;
         // 3. Manager inbox.
@@ -1504,6 +1527,17 @@ impl Orchestrator {
             self.notify(&project.id);
         }
         Ok(())
+    }
+
+    fn over_budget(p: &Project) -> Option<String> {
+        let b = p.config.policy.budget_usd?;
+        let u = &p.config.usage;
+        (u.reported_cost_usd >= b).then(|| {
+            format!(
+                "{BUDGET_HOLD} (런타임 보고 비용 ${:.2} / 예산 ${b:.2}, 비용 미보고 실행 {}건) — 새 실행을 시작하지 않습니다. 정책에서 예산을 올리거나 해제하세요",
+                u.reported_cost_usd, u.runs_without_cost
+            )
+        })
     }
 
     fn schedule_tasks(&self, project: &Project) -> Result<bool, String> {
@@ -2156,6 +2190,17 @@ impl Orchestrator {
                         if let Some(t) = p.get("result").and_then(Value::as_str) {
                             c.final_text = Some(t.to_string());
                         }
+                        let cost = p.get("total_cost_usd").and_then(Value::as_f64);
+                        let u = p.get("usage");
+                        let tin = u.and_then(|u| u.get("input_tokens")).and_then(Value::as_u64);
+                        let tout = u.and_then(|u| u.get("output_tokens")).and_then(Value::as_u64);
+                        if cost.is_some() || tin.is_some() || tout.is_some() {
+                            c.usage = Some(RunUsage {
+                                input_tokens: tin,
+                                output_tokens: tout,
+                                cost_usd: cost,
+                            });
+                        }
                         if p.get("is_error").and_then(Value::as_bool) == Some(true) {
                             c.runtime_error = true;
                         }
@@ -2169,6 +2214,17 @@ impl Orchestrator {
                         }
                     }
                     types::TASK_FAILED => c.runtime_error = true,
+                    // Codex reports token usage per turn (no cost).
+                    types::TASK_COMPLETED => {
+                        if let Some(u) = p.get("usage").filter(|u| u.is_object()) {
+                            let x = c.usage.get_or_insert_with(RunUsage::default);
+                            let add = |a: Option<u64>, k: &str| {
+                                u.get(k).and_then(Value::as_u64).map(|v| a.unwrap_or(0) + v).or(a)
+                            };
+                            x.input_tokens = add(x.input_tokens, "input_tokens");
+                            x.output_tokens = add(x.output_tokens, "output_tokens");
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -2278,6 +2334,32 @@ impl Orchestrator {
         };
         r.runtime_session_id = runtime_session.clone();
         r.ended_at = Some(now_rfc3339());
+        // Project usage, once per run (finalize_run runs once: the run leaves
+        // the active set here). Unknown cost is counted, never added as 0.
+        {
+            let mut p = self.project(&project.id)?;
+            let u = &mut p.config.usage;
+            if u.since.is_none() {
+                u.since = Some(now_rfc3339());
+            }
+            let cost = collected.usage.as_ref().and_then(|x| x.cost_usd);
+            if let Some(x) = &collected.usage {
+                u.input_tokens += x.input_tokens.unwrap_or(0);
+                u.output_tokens += x.output_tokens.unwrap_or(0);
+            }
+            match cost {
+                Some(c) => u.reported_cost_usd += c,
+                None => u.runs_without_cost += 1,
+            }
+            if r.kind == "manager_turn" {
+                u.manager_runs += 1;
+                u.manager_cost_usd += cost.unwrap_or(0.0);
+            } else {
+                u.worker_runs += 1;
+                u.worker_cost_usd += cost.unwrap_or(0.0);
+            }
+            self.save_config(&p)?;
+        }
         let mut result = r.result.clone().unwrap_or_default();
         result.collected = collected;
         r.result = Some(result);

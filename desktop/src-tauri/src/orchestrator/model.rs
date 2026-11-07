@@ -43,6 +43,10 @@ pub struct Policy {
     pub worker_commit: bool,
     /// Start a manager turn automatically when results arrive.
     pub auto_followup: bool,
+    /// Stop starting new runs once the cost the runtimes *reported* for this
+    /// project reaches this (USD). Runs without a reported cost are counted
+    /// separately, never as 0. None: no budget.
+    pub budget_usd: Option<f64>,
 }
 
 impl Default for Policy {
@@ -59,6 +63,7 @@ impl Default for Policy {
             child_cancel: "cancel".into(),
             worker_commit: true,
             auto_followup: true,
+            budget_usd: None,
         }
     }
 }
@@ -79,6 +84,7 @@ impl Policy {
         self.max_retries = self.max_retries.min(5);
         self.max_tasks_per_turn = self.max_tasks_per_turn.clamp(1, 20);
         self.max_auto_turns = self.max_auto_turns.clamp(1, 50);
+        self.budget_usd = self.budget_usd.filter(|b| *b > 0.0);
         Ok(self)
     }
 }
@@ -101,6 +107,32 @@ pub struct ProjectConfig {
     pub auto_turns: u32,
     /// Manager paused waiting for the user (limit reached / question asked).
     pub manager_hold: Option<String>,
+    /// Usage the runtimes reported for finished runs (accumulated once per run
+    /// in `finalize_run`; runs finished before this field existed are not in it).
+    pub usage: ProjectUsage,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct ProjectUsage {
+    pub reported_cost_usd: f64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub manager_runs: u32,
+    pub worker_runs: u32,
+    pub manager_cost_usd: f64,
+    pub worker_cost_usd: f64,
+    /// Finished runs whose runtime reported no cost (unknown, not free).
+    pub runs_without_cost: u32,
+    pub since: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct RunUsage {
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cost_usd: Option<f64>,
 }
 
 impl Default for ProjectConfig {
@@ -115,6 +147,7 @@ impl Default for ProjectConfig {
             policy: Policy::default(),
             auto_turns: 0,
             manager_hold: None,
+            usage: ProjectUsage::default(),
         }
     }
 }
@@ -258,6 +291,8 @@ pub struct Collected {
     /// Runtime's final message (`result` / last agent message).
     pub final_text: Option<String>,
     pub runtime_error: bool,
+    /// What the runtime reported (None: nothing reported).
+    pub usage: Option<RunUsage>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]

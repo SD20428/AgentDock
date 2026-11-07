@@ -4,10 +4,23 @@ import type { Board, Task } from "../../types";
 import { btn, btnPrimary, Field, input, Msg } from "./ui";
 
 /** A task assigned by the user. Same task / run model as manager delegation. */
-export function TaskForm({ board, parentId, onCreated, onCancel }: { board: Board; parentId?: string | null; onCreated: (t: Task) => void; onCancel?: () => void }) {
+export function TaskForm({
+  board,
+  parentId,
+  onCreated,
+  onCancel,
+  initial,
+}: {
+  board: Board;
+  parentId?: string | null;
+  onCreated: (t: Task) => void;
+  onCancel?: () => void;
+  /** Pre-filled from the goal box ("작업자에게 바로"). */
+  initial?: { title?: string; instructions?: string };
+}) {
   const workers = board.placements.filter((p) => p.role === "worker" && !p.retired_at);
-  const [title, setTitle] = useState("");
-  const [instructions, setInstructions] = useState("");
+  const [title, setTitle] = useState(initial?.title ?? "");
+  const [instructions, setInstructions] = useState(initial?.instructions ?? "");
   const [acceptance, setAcceptance] = useState("");
   const [constraints, setConstraints] = useState("");
   const [assignee, setAssignee] = useState(workers[0]?.id ?? "");

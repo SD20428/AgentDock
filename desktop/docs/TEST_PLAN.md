@@ -533,3 +533,16 @@ closes, so the phone can tell an intentional stop from a network loss. Real phon
 * UI: responses are applied only if they are the newest request of the current project (no stale overwrite on
   project switch / slow answers); the 5 s polling became a 15 s safety net that is skipped while pushes arrive.
 * **Not measured** (build/run skipped): before/after timings and sizes per history size are still to be taken.
+
+## D-05 AI cost and context
+
+* Manager turn context (`prompts::task_context`): unfinished, failed / unknown and inbox-related tasks (plus their
+  parents and prerequisites) in full, with parent / prerequisite ids on each line; other completed / cancelled
+  tasks as counts + 8 recent titles (`list_tasks` for the rest). Unit test `context_tests` written, **not run**.
+* Usage: `Collected.usage` from the runtime's own report (Claude `total_cost_usd` + tokens, Codex tokens);
+  `ProjectConfig.usage` accumulated once per finished run (manager vs worker); runs without a reported cost are
+  counted (`runs_without_cost`), never added as $0. Shown under 위임 정책·설정 → AI 사용량.
+* Budget: `Policy.budget_usd` (reported cost). Reached → no new runs / manager turns, manager hold explains it;
+  raising / clearing the budget releases the hold. Running runs finish.
+* Small tasks: "작업자에게 바로" in the goal box opens the task form pre-filled (no manager turn).
+* **Not measured**: cost / time comparison before and after the context change.

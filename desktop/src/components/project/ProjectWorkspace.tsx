@@ -4,7 +4,7 @@ import { buildTree, pathTo, statusCounts, taskAttention, TASK_STATUS_LABEL, visi
 import { formatTime } from "../../lib/status";
 import { api, errorText } from "../../services/api";
 import { useApp } from "../../stores/AppStore";
-import type { AgentDockEvent, Board, Diagnosis, EvidenceRef, Policy, ProjectInfo, SupportState, TaskStatus } from "../../types";
+import type { AgentDockEvent, Board, Diagnosis, EvidenceRef, Policy, ProjectInfo, ProjectUsage, SupportState, TaskStatus } from "../../types";
 import { LogActions } from "../LogActions";
 import { NewSessionForm } from "../NewSessionForm";
 import { SessionCard } from "../SessionCard";
@@ -167,7 +167,7 @@ export function ProjectWorkspace({ info, projects, onBack, onRemoved }: { info: 
   );
 }
 
-function Composer({ board, reload, goAgents }: { board: Board; reload: () => void; goAgents: () => void }) {
+function Composer({ board, reload, goAgents, onDirect }: { board: Board; reload: () => void; goAgents: () => void; onDirect: (text: string) => void }) {
   const [text, setText] = useState("");
   const [acceptance, setAcceptance] = useState("");
   const [constraints, setConstraints] = useState("");
@@ -208,8 +208,18 @@ function Composer({ board, reload, goAgents }: { board: Board; reload: () => voi
       <div className="flex gap-2">
         <textarea className={`${input} min-h-16`} value={text} onChange={(e) => setText(e.target.value)} placeholder="관리 AI에게 목표·지시를 보내세요 (예: 로그인 API를 만들고 테스트까지 통과시켜)" name="goal" />
         <div className="flex shrink-0 flex-col gap-1">
-          <button type="button" className={btnPrimary} disabled={busy || !text.trim()} onClick={send}>
+          <button type="button" className={btnPrimary} disabled={busy || !text.trim()} onClick={send} title="관리 AI가 작업을 나누고 위임합니다 (복잡한 목표)">
             보내기
+          </button>
+          <button
+            type="button"
+            className={btnSm}
+            disabled={!text.trim()}
+            onClick={() => (onDirect(text), setText(""))}
+            title="관리 AI 턴 없이 작업자 한 명에게 바로 맡깁니다 (작은 작업: 호출 비용·시간 절약)"
+            data-action="direct-task"
+          >
+            작업자에게 바로
           </button>
           <button type="button" className={btnSm} onClick={() => setMore((m) => !m)}>
             {more ? "간단히" : "완료 조건·제약"}
@@ -346,6 +356,8 @@ function WorkView({
   const [query, setQuery] = useState("");
   const [statuses, setStatuses] = useState<Set<string>>(new Set());
   const [assigning, setAssigning] = useState(false);
+  // Goal-box text handed to a worker directly (small task, no manager turn).
+  const [draft, setDraft] = useState<string | null>(null);
   const rows = visibleRows(root, collapsed, query, statuses);
   const counts = statusCounts(board.tasks);
   const path = pathTo(root, selected);
@@ -391,7 +403,7 @@ function WorkView({
   };
   return (
     <div className="flex flex-col gap-3">
-      <Composer board={board} reload={reload} goAgents={goAgents} />
+      <Composer board={board} reload={reload} goAgents={goAgents} onDirect={(text) => (setDraft(text), setAssigning(true))} />
       <Attention board={board} onSelect={select} diagnoses={diagnoses} onDiag={onDiag} />
       <div className="grid min-h-0 grid-cols-1 gap-3 xl:grid-cols-[minmax(22rem,1fr)_minmax(26rem,1.2fr)]">
         <div className="flex min-w-0 flex-col gap-2">
@@ -424,7 +436,13 @@ function WorkView({
           </div>
           {assigning && (
             <Section title="작업 할당 (사용자)">
-              <TaskForm board={board} onCreated={(t) => (setAssigning(false), reload(), select(t.id))} onCancel={() => setAssigning(false)} />
+              <TaskForm
+                key={draft ?? ""}
+                board={board}
+                initial={draft ? { title: draft.split("\n")[0].slice(0, 80), instructions: draft } : undefined}
+                onCreated={(t) => (setAssigning(false), setDraft(null), reload(), select(t.id))}
+                onCancel={() => (setAssigning(false), setDraft(null))}
+              />
             </Section>
           )}
           {path.length > 1 && (
@@ -711,7 +729,13 @@ function SettingsView({ board, reload, onRemoved }: { board: Board; reload: () =
             <input type="checkbox" checked={policy.auto_followup} onChange={(e) => set("auto_followup", e.target.checked)} /> 결과 도착 시 관리 AI 후속 턴 자동 시작
           </label>
         </div>
+        <div className="mt-2 grid grid-cols-1 gap-2 md:grid-cols-3">
+          <Field label="프로젝트 예산 USD (런타임 보고 비용 기준, 비우면 없음)" hint="도달하면 새 실행을 시작하지 않습니다 (실행 중인 것은 끝까지). 비용을 보고하지 않는 실행은 0으로 계산하지 않고 따로 셉니다.">
+            <input type="number" step="0.5" className={input} value={policy.budget_usd ?? ""} onChange={(e) => set("budget_usd", e.target.value ? Number(e.target.value) : null)} name="budget_usd" />
+          </Field>
+        </div>
       </Section>
+      <UsageSection usage={cfg.usage} budget={cfg.policy.budget_usd} />
       <Msg m={msg} />
       <div className="flex gap-2">
         <button type="button" className={btnPrimary} onClick={save}>
@@ -763,5 +787,32 @@ function SessionsView({ info, projects }: { info: ProjectInfo; projects: Project
         </ol>
       </div>
     </div>
+  );
+}
+
+const usd = (n: number) => "$" + n.toFixed(2);
+
+function UsageSection({ usage, budget }: { usage: ProjectUsage | undefined; budget: number | null | undefined }) {
+  const u = usage;
+  if (!u) return null;
+  const runs = u.manager_runs + u.worker_runs;
+  return (
+    <Section title="AI 사용량 (런타임이 보고한 값)">
+      {runs === 0 ? (
+        <div className="text-xs text-slate-500">아직 집계된 실행이 없습니다.</div>
+      ) : (
+        <div className="flex flex-col gap-1 text-xs text-slate-300" data-testid="project-usage">
+          <div>
+            보고 비용 <b>{usd(u.reported_cost_usd)}</b>
+            {budget ? ` / 예산 ${usd(budget)}` : ""} · 입력 {u.input_tokens.toLocaleString()} · 출력 {u.output_tokens.toLocaleString()} 토큰
+          </div>
+          <div>
+            관리 AI 턴 {u.manager_runs}회 ({usd(u.manager_cost_usd)}) · 작업자 실행 {u.worker_runs}회 ({usd(u.worker_cost_usd)})
+          </div>
+          {u.runs_without_cost > 0 && <div className="text-amber-300">비용을 보고하지 않은 실행 {u.runs_without_cost}회 — 실제 비용은 위 금액보다 클 수 있습니다 (예: Codex는 토큰만 보고).</div>}
+          <div className="text-slate-500">집계 시작: {u.since ? formatTime(u.since) : "—"} (이전 실행은 포함되지 않음). AI 지원 사용량은 AI 지원 탭에 따로 표시됩니다.</div>
+        </div>
+      )}
+    </Section>
   );
 }

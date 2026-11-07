@@ -425,6 +425,20 @@ export interface Policy {
   child_cancel: "cancel" | "keep";
   worker_commit: boolean;
   auto_followup: boolean;
+  /** Reported-cost budget (USD); null = none. */
+  budget_usd: number | null;
+}
+
+export interface ProjectUsage {
+  reported_cost_usd: number;
+  input_tokens: number;
+  output_tokens: number;
+  manager_runs: number;
+  worker_runs: number;
+  manager_cost_usd: number;
+  worker_cost_usd: number;
+  runs_without_cost: number;
+  since: string | null;
 }
 
 export interface ProjectConfig {
@@ -437,6 +451,7 @@ export interface ProjectConfig {
   policy: Policy;
   auto_turns: number;
   manager_hold: string | null;
+  usage: ProjectUsage;
 }
 
 export interface Placement {
