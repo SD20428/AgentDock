@@ -619,6 +619,8 @@ export interface RuntimeSupport {
   delegation: boolean;
   resume: boolean;
   verified: boolean;
+  /** Environment / version / date of that verification (not "all OS"). */
+  verified_scope: string;
   permission_modes: string[];
   note: string;
 }

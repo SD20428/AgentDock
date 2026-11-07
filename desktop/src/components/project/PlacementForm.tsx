@@ -102,13 +102,13 @@ export function PlacementForm({ role, runtimes, defaultRuntime, existing, assetI
         <Field label="이름">
           <input className={input} value={name} onChange={(e) => setName(e.target.value)} placeholder={role === "manager" ? "메인 관리 AI" : picked?.name ?? "작업자"} name="name" />
         </Field>
-        <Field label="런타임" hint={sup ? `${sup.available ? "" : "⚠ "}${sup.note}` : undefined}>
+        <Field label="런타임" hint={sup ? `${sup.available ? "" : "⚠ "}${sup.note}${sup.verified ? ` · 검증 범위: ${sup.verified_scope}` : ""}` : undefined}>
           <select className={input} value={runtime} onChange={(e) => (setRuntime(e.target.value as RuntimeId), setMode(""))} name="runtime">
             {runtimes.map((r) => (
               <option key={r.id} value={r.id} disabled={!r.available && r.id !== runtime}>
                 {RUNTIME_NAME[r.id] ?? r.label}
                 {r.available ? "" : " (설치 필요)"}
-                {r.verified ? "" : " · 위임 흐름 미검증"}
+                {r.verified ? " · 위임 검증(환경 한정)" : " · 위임 흐름 미검증"}
               </option>
             ))}
           </select>

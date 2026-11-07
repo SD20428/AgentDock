@@ -34,6 +34,8 @@ pub struct RuntimeSupport {
     pub resume: bool,
     /// The full manager → task → result → follow-up flow was verified with the real CLI.
     pub verified: bool,
+    /// Where / with what `verified` was established (never "every OS / version").
+    pub verified_scope: String,
     pub permission_modes: Vec<&'static str>,
     pub note: String,
 }
@@ -104,6 +106,7 @@ pub fn support(runtime: &str) -> RuntimeSupport {
             delegation: true,
             resume: true,
             verified: true,
+            verified_scope: "Linux(WSL2) 헤드리스 Supervisor + Claude Code 2.1.x, 2026-11-07·08 (TEST_PLAN Round 7·8). Windows GUI·다른 버전은 미검증".into(),
             permission_modes: vec!["acceptEdits", "dontAsk", "plan", "bypassPermissions"],
             note: if available {
                 "claude -p (stream-json) — 관리 AI 위임·결과 회수·후속 처리 검증됨. 대화는 --resume으로 이어집니다.".into()
@@ -119,6 +122,7 @@ pub fn support(runtime: &str) -> RuntimeSupport {
             delegation: true,
             resume: false,
             verified: false,
+            verified_scope: String::new(),
             permission_modes: vec!["workspace-write", "read-only"],
             note: if available {
                 "codex exec --json — 실행·이벤트 수집·MCP 위임 연결 구현. 대화 재개 없이 매 턴 새 실행 + 컨텍스트 인계. 전체 위임 흐름은 미검증.".into()
@@ -134,6 +138,7 @@ pub fn support(runtime: &str) -> RuntimeSupport {
             delegation: false,
             resume: false,
             verified: false,
+            verified_scope: String::new(),
             permission_modes: vec![],
             note: "실행 런타임이 아닙니다 — Claude Code 또는 Codex를 선택하세요 (범용 정의는 지침 텍스트로 변환되어 사용됩니다).".into(),
         },
