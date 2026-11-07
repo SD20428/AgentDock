@@ -26,6 +26,43 @@ pub struct SessionUsage {
     pub process_count: usize,
     pub cpu_percent: f32,
     pub memory_bytes: u64,
+    /// An AI CLI process found in the session's process tree (evidence for
+    /// identifying what runs in a plain terminal).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ai_process: Option<AiProcess>,
+    /// `wsl.exe` is part of the tree (the terminal entered WSL; processes
+    /// inside the WSL VM are not visible from Windows).
+    pub wsl: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct AiProcess {
+    /// claude_code | codex
+    pub runtime: String,
+    pub pid: u32,
+    pub name: String,
+}
+
+/// What an executable / command line is, from its own name or package path
+/// (never from window titles or output text).
+pub fn classify_ai(name: &str, cmd: &[String]) -> Option<&'static str> {
+    let n = name.to_ascii_lowercase();
+    let n = n.trim_end_matches(".exe");
+    match n {
+        "claude" => return Some("claude_code"),
+        "codex" => return Some("codex"),
+        _ => {}
+    }
+    if matches!(n, "node" | "bun" | "deno") {
+        let joined = cmd.join(" ").to_ascii_lowercase().replace('\\', "/");
+        if joined.contains("@anthropic-ai/claude-code") || joined.contains("/claude-code/cli") {
+            return Some("claude_code");
+        }
+        if joined.contains("@openai/codex") {
+            return Some("codex");
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -131,6 +168,8 @@ impl ResourceMonitor {
                 let mut stack = vec![root_pid];
                 let mut seen = std::collections::HashSet::new();
                 let (mut cpu, mut mem) = (0.0f32, 0u64);
+                let mut ai_process: Option<AiProcess> = None;
+                let mut wsl = false;
                 while let Some(p) = stack.pop() {
                     if !seen.insert(p) {
                         continue;
@@ -138,6 +177,25 @@ impl ResourceMonitor {
                     if let Some(proc_) = sys.process(p) {
                         cpu += proc_.cpu_usage();
                         mem += proc_.memory();
+                        let name = proc_.name().to_string_lossy().into_owned();
+                        if name.eq_ignore_ascii_case("wsl.exe") || name.eq_ignore_ascii_case("wslhost.exe") {
+                            wsl = true;
+                        }
+                        if ai_process.is_none() {
+                            let cmd: Vec<String> = proc_
+                                .cmd()
+                                .iter()
+                                .take(8)
+                                .map(|a| a.to_string_lossy().into_owned())
+                                .collect();
+                            if let Some(rt) = classify_ai(&name, &cmd) {
+                                ai_process = Some(AiProcess {
+                                    runtime: rt.into(),
+                                    pid: p.as_u32(),
+                                    name,
+                                });
+                            }
+                        }
                     }
                     if let Some(ch) = children.get(&p) {
                         stack.extend(ch.iter().copied());
@@ -149,6 +207,8 @@ impl ResourceMonitor {
                     process_count: seen.len(),
                     cpu_percent: norm(cpu),
                     memory_bytes: mem,
+                    ai_process,
+                    wsl,
                 })
             })
             .collect();
@@ -195,5 +255,24 @@ impl ResourceMonitor {
             top_processes: top,
             warnings,
         }
+    }
+}
+
+#[cfg(test)]
+mod ai_tests {
+    use super::classify_ai;
+
+    #[test]
+    fn identifies_ai_cli_from_executable_and_package() {
+        assert_eq!(classify_ai("claude", &[]), Some("claude_code"));
+        assert_eq!(classify_ai("Codex.exe", &[]), Some("codex"));
+        let c = |s: &str| s.split(' ').map(str::to_string).collect::<Vec<_>>();
+        assert_eq!(
+            classify_ai("node.exe", &c(r"node C:\npm\node_modules\@anthropic-ai\claude-code\cli.js")),
+            Some("claude_code")
+        );
+        assert_eq!(classify_ai("node", &c("node /usr/lib/node_modules/@openai/codex/bin/codex.js")), Some("codex"));
+        assert_eq!(classify_ai("node", &c("node server.js claude")), None, "a word in arguments is not evidence");
+        assert_eq!(classify_ai("bash", &c("bash -c claude")), None);
     }
 }

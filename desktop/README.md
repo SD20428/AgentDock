@@ -36,6 +36,7 @@ Verification differs per feature and platform — "implemented" is not "verified
 | Review fixes: masking, runtime file 0600, ignored events, observed restart | yes | **no** | yes (4) |
 | Review fixes: project attribution, lifecycle metadata, restore, reconnect, supervisor lock, RPC limits | yes | **no** (CI compile only, 6) | yes (5) |
 | Project work: orchestrator, manager AI, placements, task tree, MCP delegation, Git ops, DB v4 | yes | **no** (GUI feature not built; UI rendered in headless Chrome from recorded data only) | yes (7) — incl. real Claude Code end to end; Codex runtime **not** verified |
+| update_d.md D-01–D-09 (cancel race, usage/budget, pickers, WSL runs, AI identification, …) | yes | **no** | **no** — not compiled or tested (round 10) |
 | Phone connection (remote API v1, pairing, devices, DB v6) | yes — desktop side only, mobile app not built | **no** | **no** — not compiled or tested yet (round 9) |
 | AI support: diagnoses, support MCP tools, proposals / approval / verification, DB v5 | yes | **no** | yes (8) — incl. real Claude Code as support AI; UI not clicked through in a real window; Codex as support AI **not** verified |
 

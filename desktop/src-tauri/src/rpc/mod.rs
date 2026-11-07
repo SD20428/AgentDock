@@ -114,6 +114,14 @@ pub fn dispatch(
                     .map_err(|e| format!("invalid spec: {e}"))?;
             to_value(s.create_session(spec).map_err(|e| e.to_string())?)
         }
+        "set_ai_identity" => to_value(
+            s.set_ai_identity(
+                &p_str(p, "id")?,
+                p_opt(p, "runtime").as_deref(),
+                p.get("retry").and_then(Value::as_bool).unwrap_or(false),
+            )
+            .map_err(|e| e.to_string())?,
+        ),
         "restart_session" => to_value(
             s.restart_session(&p_str(p, "id")?)
                 .map_err(|e| e.to_string())?,

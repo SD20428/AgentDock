@@ -74,6 +74,8 @@ export interface SessionSnapshot {
   output_bytes: number;
   live: boolean;
   agent: string | null;
+  /** What AI runs here, from evidence (display only; control is `kind`). */
+  ai?: AiIdentity | null;
   parent_session_id: string | null;
   subagents: SubagentInfo[];
   training: TrainingInfo | null;
@@ -1064,4 +1066,15 @@ export interface SavedPath {
 export interface SavedPaths {
   recent: SavedPath[];
   favorites: SavedPath[];
+}
+
+export interface AiIdentity {
+  status: "detecting" | "connected" | "unknown" | "ended";
+  runtime: string | null;
+  evidence: "adapter" | "hook" | "exec" | "process" | "manual" | "";
+  detail: string;
+  environment: "host" | "wsl" | null;
+  pid: number | null;
+  manual: boolean;
+  updated_at: string;
 }

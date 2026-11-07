@@ -1,4 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
+import { AiBadge } from "../components/AiBadge";
 import { ProgressRing } from "../components/ProgressRing";
 import { AgentTimeline, SubagentTree, TrainingPanel } from "../components/AgentViews";
 import { LogActions } from "../components/LogActions";
@@ -280,6 +281,45 @@ function HooksBanner() {
   );
 }
 
+/** AI identity: shown from evidence; the user can correct it or detect again. Display only. */
+function AiControl({ s }: { s: SessionSnapshot }) {
+  const { upsertSession } = useApp();
+  const [error, setError] = useState<string | null>(null);
+  const run = async (runtime: string | null, retry: boolean) => {
+    setError(null);
+    try {
+      upsertSession(await api.setAiIdentity(s.id, runtime, retry));
+    } catch (e) {
+      setError(errorText(e));
+    }
+  };
+  return (
+    <span className="inline-flex flex-wrap items-center gap-1.5 text-xs">
+      {s.ai ? <AiBadge s={s} /> : <span className="text-slate-500">AI 근거 없음</span>}
+      {s.ai?.detail && <span className="text-slate-500">{s.ai.detail}</span>}
+      <select
+        className="rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-xs text-slate-200"
+        value=""
+        onChange={(e) => {
+          const v = e.target.value;
+          if (v === "retry") run(null, true);
+          else if (v === "none") run(null, false);
+          else if (v) run(v, false);
+        }}
+        title="표시 정정용입니다. 실행·제어 권한은 바뀌지 않습니다."
+        data-ai-select
+      >
+        <option value="">정정…</option>
+        <option value="claude_code">Claude Code로 지정</option>
+        <option value="codex">Codex로 지정</option>
+        <option value="none">종류 미확인으로 지정</option>
+        <option value="retry">자동 감지 다시 시도</option>
+      </select>
+      {error && <span className="text-rose-300">{error}</span>}
+    </span>
+  );
+}
+
 /** Category selector: metadata only, never restarts or changes the process. */
 function CategoryControl({ s }: { s: SessionSnapshot }) {
   const { upsertSession } = useApp();
@@ -399,6 +439,7 @@ function SessionDetail({ s, onNotes }: { s: SessionSnapshot; onNotes: (id: strin
 
   const info: Array<[string, React.ReactNode]> = [
     ["범주", <CategoryControl s={s} />],
+    ["AI", <AiControl s={s} />],
     ["유형", s.kind === "managed" ? "Managed Session (입출력 관리)" : "Observed Session (읽기 전용)"],
     ["터미널", s.shell_label],
     ["명령", s.command ? <code className="break-all text-slate-200">{s.command}</code> : "대화형 셸"],

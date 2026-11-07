@@ -84,6 +84,7 @@ export const api = {
   restartSession: (id: string) => rpc<SessionSnapshot>("restart_session", { id }),
   /** null = back to automatic. Metadata only; the process is untouched. */
   setSessionCategory: (id: string, category: SessionCategory | null) => rpc<SessionSnapshot>("set_session_category", { id, category }),
+  setAiIdentity: (id: string, runtime: string | null, retry = false) => rpc<SessionSnapshot>("set_ai_identity", { id, runtime, retry }),
   getSessionNotes: (id: string) => rpc<SessionNotes>("get_session_notes", { id }),
   /** Stored only — a verification command is never executed. */
   setSessionNotes: (id: string, notes: Partial<SessionNotes>) => rpc<SessionNotes>("set_session_notes", { id, notes }),

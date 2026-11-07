@@ -277,6 +277,28 @@ pub fn resolve_log_spec(spec: &SessionSpec) -> Result<ResolvedLog, String> {
     Ok((Some(adapter), Some((path, format))))
 }
 
+/// Identity of the AI running in a session.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct AiIdentity {
+    /// detecting | connected | unknown | ended
+    pub status: String,
+    /// claude_code | codex | None (not identified)
+    pub runtime: Option<String>,
+    /// adapter | hook | exec | process | manual
+    pub evidence: String,
+    pub detail: String,
+    /// host | wsl (the terminal entered WSL)
+    pub environment: Option<String>,
+    pub pid: Option<u32>,
+    /// Set by the user: automatic detection does not overwrite it.
+    pub manual: bool,
+    pub updated_at: String,
+}
+
+/// Seconds a session in the AI category stays "detecting" before "unknown".
+const AI_DETECT_SECS: i64 = 30;
+
 fn default_io_mode() -> String {
     "pty".into()
 }
@@ -342,6 +364,10 @@ pub struct SessionSnapshot {
     /// supervisor restart; snapshots without it fall back to `last_event_at`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_applied_event_at: Option<String>,
+    /// What AI runs in this session, from evidence (adapter / hook / exec /
+    /// process tree / user). Display only: never changes what can be controlled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai: Option<AiIdentity>,
     /// Sub-agent stops received before their start (bounded; internal).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub orphan_subagent_stops: Vec<OrphanStop>,
@@ -820,8 +846,175 @@ impl SessionManager {
         if meta.kind == "managed" {
             meta.output_bytes = s.total_bytes.load(Ordering::Relaxed);
         }
+        // Structured evidence (stream adapter, orchestrated exec, hooks) names
+        // the runtime directly; it wins over process guesses unless the user set it.
+        if !meta.ai.as_ref().is_some_and(|a| a.manual) {
+            if let Some(agent) = meta.agent.clone() {
+                let evidence = match meta.adapter.as_deref() {
+                    Some("claude_stream") | Some("codex_jsonl") => "adapter",
+                    _ if meta.kind == "observed" => "hook",
+                    _ => "exec",
+                };
+                let status = if meta.live { "connected" } else { "ended" };
+                let same = meta.ai.as_ref().is_some_and(|a| {
+                    a.runtime.as_deref() == Some(agent.as_str()) && a.status == status && a.evidence == evidence
+                });
+                if !same {
+                    let env = meta.ai.as_ref().and_then(|a| a.environment.clone());
+                    meta.ai = Some(AiIdentity {
+                        status: status.into(),
+                        runtime: Some(agent),
+                        evidence: evidence.into(),
+                        detail: String::new(),
+                        environment: env,
+                        pid: None,
+                        manual: false,
+                        updated_at: now_rfc3339(),
+                    });
+                }
+            }
+        }
         category::apply(&mut meta);
         meta.clone()
+    }
+
+    /// Process-tree evidence from the resource monitor for a live managed
+    /// session: an AI CLI found under it (or gone again), and whether the
+    /// terminal entered WSL. Updates the identity per execution: a new CLI
+    /// replaces the old one, an exited one becomes "ended". Never restarts,
+    /// renames or duplicates the session.
+    pub fn observe_ai(&self, id: &str, process: Option<(&str, u32, &str)>, wsl: bool) {
+        let Ok(e) = self.get(id) else { return };
+        let changed = {
+            let mut m = e.meta.lock().unwrap();
+            if !m.live || m.kind != "managed" || m.ai.as_ref().is_some_and(|a| a.manual) {
+                return;
+            }
+            // Structured evidence is handled in `merged`.
+            if m.agent.is_some() {
+                false
+            } else {
+                let prev = m.ai.clone();
+                let env = Some(if wsl { "wsl" } else { "host" }.to_string());
+                let next: Option<AiIdentity> = match process {
+                    Some((rt, pid, name)) => Some(AiIdentity {
+                        status: "connected".into(),
+                        runtime: Some(rt.into()),
+                        evidence: "process".into(),
+                        detail: format!("프로세스 {name} (pid {pid})"),
+                        environment: env,
+                        pid: Some(pid),
+                        manual: false,
+                        updated_at: now_rfc3339(),
+                    }),
+                    None => match prev.as_ref() {
+                        Some(a) if a.evidence == "process" && a.status == "connected" => Some(AiIdentity {
+                            status: "ended".into(),
+                            detail: format!("{} 종료됨", a.detail),
+                            updated_at: now_rfc3339(),
+                            ..a.clone()
+                        }),
+                        Some(a) if a.status == "ended" => Some(a.clone()),
+                        _ if m.category == "ai" => {
+                            let started = prev
+                                .as_ref()
+                                .filter(|a| a.status == "detecting")
+                                .and_then(|a| chrono::DateTime::parse_from_rfc3339(&a.updated_at).ok());
+                            let old = started.is_some_and(|t| {
+                                (chrono::Local::now().fixed_offset() - t).num_seconds() > AI_DETECT_SECS
+                            });
+                            match prev.as_ref() {
+                                Some(a) if a.status == "unknown" => Some(a.clone()),
+                                Some(a) if a.status == "detecting" && !old => Some(a.clone()),
+                                Some(_) | None if started.is_none() => Some(AiIdentity {
+                                    status: "detecting".into(),
+                                    evidence: String::new(),
+                                    detail: if wsl {
+                                        "WSL 안의 프로세스는 Windows에서 보이지 않습니다 — 훅·구조화 이벤트가 오면 식별됩니다".into()
+                                    } else {
+                                        String::new()
+                                    },
+                                    environment: env,
+                                    updated_at: now_rfc3339(),
+                                    ..Default::default()
+                                }),
+                                _ => Some(AiIdentity {
+                                    status: "unknown".into(),
+                                    detail: "실행 근거(프로세스·훅·구조화 이벤트)를 찾지 못했습니다 — 터미널·로그 기능만 제공합니다".into(),
+                                    environment: env,
+                                    updated_at: now_rfc3339(),
+                                    ..Default::default()
+                                }),
+                            }
+                        }
+                        _ => prev.clone(),
+                    },
+                };
+                // Compare without the timestamp.
+                let key = |a: &Option<AiIdentity>| {
+                    a.as_ref().map(|x| (x.status.clone(), x.runtime.clone(), x.pid, x.environment.clone()))
+                };
+                if key(&next) != key(&prev) {
+                    if next.as_ref().is_some_and(|a| a.status == "connected")
+                        && m.category_source != category::SOURCE_USER
+                    {
+                        // A plain terminal running an AI CLI is an AI session.
+                        m.category = "ai".into();
+                    }
+                    m.ai = next;
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if changed {
+            self.publish_snapshot(id, &e, true);
+        }
+    }
+
+    /// User correction (`runtime`: claude_code | codex | None = not an AI /
+    /// unknown) or `retry`: forget the identity and detect again.
+    pub fn set_ai_identity(&self, id: &str, runtime: Option<&str>, retry: bool) -> Result<SessionSnapshot, SessionError> {
+        if let Some(r) = runtime {
+            if !matches!(r, "claude_code" | "codex") {
+                return Err(SessionError::InvalidRequest(format!("unknown runtime '{r}'")));
+            }
+        }
+        let set = |m: &mut SessionSnapshot| {
+            m.ai = if retry {
+                None
+            } else {
+                Some(AiIdentity {
+                    status: if runtime.is_some() { "connected" } else { "unknown" }.into(),
+                    runtime: runtime.map(str::to_string),
+                    evidence: "manual".into(),
+                    detail: "사용자가 지정".into(),
+                    environment: m.ai.as_ref().and_then(|a| a.environment.clone()),
+                    pid: None,
+                    manual: true,
+                    updated_at: now_rfc3339(),
+                })
+            };
+        };
+        if let Ok(e) = self.get(id) {
+            set(&mut e.meta.lock().unwrap());
+            self.publish_snapshot(id, &e, true);
+            return self.snapshot(id).ok_or_else(|| SessionError::NotFound(id.into()));
+        }
+        let mut stored = self
+            .inner
+            .storage
+            .get_session(id)
+            .map_err(|e| SessionError::Io(e.to_string()))?
+            .ok_or_else(|| SessionError::NotFound(id.into()))?;
+        set(&mut stored);
+        self.inner
+            .storage
+            .upsert_session(&stored)
+            .map_err(|e| SessionError::Io(e.to_string()))?;
+        self.inner.bus.publish(BusMessage::SessionUpdated(stored.clone()));
+        Ok(stored)
     }
 
     fn on_transition(&self, tr: &Transition) {
@@ -928,6 +1121,7 @@ impl SessionManager {
                 adapter_errors: 0,
                 lifecycle_started_at: None,
                 last_applied_event_at: None,
+                ai: None,
                 orphan_subagent_stops: vec![],
                 category: String::new(),
                 category_source: String::new(),
@@ -1301,6 +1495,7 @@ impl SessionManager {
             adapter_errors: 0,
             lifecycle_started_at: None,
             last_applied_event_at: None,
+            ai: None,
             orphan_subagent_stops: vec![],
             category: String::new(),
             category_source: String::new(),

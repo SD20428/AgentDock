@@ -235,6 +235,15 @@ impl AppCore {
                     std::thread::sleep(interval);
                     let Some(core) = core.upgrade() else { break };
                     let sample = core.resources.sample(&core.sessions.live_pids());
+                    for u in &sample.sessions {
+                        core.sessions.observe_ai(
+                            &u.session_id,
+                            u.ai_process
+                                .as_ref()
+                                .map(|a| (a.runtime.as_str(), a.pid, a.name.as_str())),
+                            u.wsl,
+                        );
+                    }
                     if !sample.warnings.is_empty() && last_warning.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
                         last_warning = Some(Instant::now());
                         core.sessions.dispatch(AgentDockEvent::new(

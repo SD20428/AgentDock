@@ -589,3 +589,26 @@ closes, so the phone can tell an intentional stop from a network loss. Real phon
   process evidence); Git / worktrees for WSL projects on Windows still use the host view (such tasks run in the
   shared folder, serially) and collected Git changes are not read through the share yet.
 * Tests `location_tests` written, **not run**; nothing was run on Windows.
+
+## D-09 generic "AI" display, identified after launch
+
+* `SessionSnapshot.ai` (`AiIdentity`: status detecting / connected / unknown / ended, runtime, evidence adapter /
+  hook / exec / process / manual, environment host / wsl, pid, manual flag) — separate from category, adapter
+  and `kind` (managed / observed control is unchanged by identification).
+* Evidence: structured stream adapters, orchestrated exec and hooks name the runtime (`merged`); for plain
+  terminals the resource monitor (every 2 s) walks the session's process tree and classifies a CLI by executable
+  name or package path (`classify_ai`: `claude`, `codex`, node/bun/deno running `@anthropic-ai/claude-code` /
+  `@openai/codex`) — never by session name or output text. A found CLI turns an auto-category terminal into "AI";
+  its exit marks the identity "ended"; another CLI replaces it. "AI" sessions without evidence stay "감지 중" for
+  30 s, then "종류 미확인" (terminal / log features only). Detection never restarts, renames or duplicates a session.
+* WSL: `wsl.exe` in the tree marks the environment; processes inside the WSL VM are invisible from Windows, so
+  such sessions are identified only through hooks / structured events (stated in the detail text).
+* UI: "AI · 감지 중 / 연결됨 / 종류 미확인 / 종료됨" badge + product badge on session cards; session detail "AI" row
+  with correction (Claude Code / Codex / 미확인) and "자동 감지 다시 시도" (RPC `set_ai_identity`).
+* `classify_ai` unit test written, **not run**; no live terminal / Windows / WSL check.
+
+## Round 10 summary
+
+All of D-01 … D-09 were implemented or prepared **without compiling or running anything** (by request). The
+first CI run on this branch is the first compile. D-02 (Windows GUI) and real-phone / LAN / external checks
+need a person on those machines (see WINDOWS_VERIFY.md).

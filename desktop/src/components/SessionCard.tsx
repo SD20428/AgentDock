@@ -1,4 +1,5 @@
 import { useNow } from "../hooks/useNow";
+import { AiBadge } from "./AiBadge";
 import { formatDuration, relativeTime, sessionElapsed } from "../lib/status";
 import type { SessionSnapshot } from "../types";
 import { ProgressRing } from "./ProgressRing";
@@ -31,6 +32,7 @@ export function SessionCard({ s, onOpen, selected }: { s: SessionSnapshot; onOpe
             <StateBadge state={s.state} confidence={s.confidence} />
             <span>{s.shell_label}</span>
             {s.kind === "observed" && <span className="rounded bg-slate-800 px-1 text-[10px] text-slate-400">observed</span>}
+            <AiBadge s={s} />
             {s.pid !== null && <span className="tabular-nums">PID {s.pid}</span>}
           </div>
         </div>
