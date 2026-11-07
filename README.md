@@ -1,77 +1,8 @@
 # AgentDock
 
-Desktop dashboard (Tauri 2 + Rust + React) that shows the state of terminal jobs — PowerShell,
-CMD, WSL — without having to look at the terminal. Product requirements: [`PRDV1.md`](PRDV1.md).
+| 폴더 | 내용 |
+| --- | --- |
+| [desktop/](desktop/) | 컴퓨터 앱 — Tauri 2 + Rust + React, Supervisor, 프로젝트·관리 AI·작업 트리, Git, AI 지원. 설명과 명령은 [desktop/README.md](desktop/README.md) |
+| [mobile/](mobile/) | 핸드폰 앱 (개발 예정) — [mobile/README.md](mobile/README.md) |
 
-## Status
-
-Features (all implemented):
-* **Phase 0–2** — terminal sessions (PTY/pipe), state engine, projects, WSL, CPU/RAM,
-* **Session Supervisor** — sessions run in a background process; the GUI can close/crash/restart and re-attach,
-* **Claude Code hooks** — observed Claude sessions, sub-agent tree, waiting-for-input/approval states,
-* **Codex `exec --json`** and **training JSONL** adapters (determinate progress, loss/accuracy charts, ETA estimate),
-* **Notifications** — in-app list + Windows toasts, per-type toggles, cooldown,
-* **Training CSV / TensorBoard** log adapters (file follow, no TensorFlow dependency),
-* **Workspace Safety** — Git worktree list/create/remove (non-destructive), per-worktree sessions,
-  conflict-risk display, safe stop warning; event log export (JSONL) and deletion.
-
-Verification differs per feature and platform — "implemented" is not "verified on Windows":
-
-| Area | Implemented | Windows 11 verified (round) | Headless Linux verified (round) |
-|---|---|---|---|
-| Phase 0–2 terminal / state / WSL / resources | yes | yes — GUI E2E (1) | core only (3–5) |
-| Supervisor, Claude hooks, Codex, training JSONL, notifications | yes | yes — GUI E2E + real Claude Code (2); toasts not visually confirmed, real Codex CLI **not** | core only (3–5) |
-| Training CSV / TensorBoard, Workspace Safety, log export/delete | yes | **no** (developed headless) | yes (3) |
-| Review fixes: masking, runtime file 0600, ignored events, observed restart | yes | **no** | yes (4) |
-| Review fixes: project attribution, lifecycle metadata, restore, reconnect, supervisor lock, RPC limits | yes | **no** (CI compile only, 6) | yes (5) |
-
-"Windows 11 verified" refers to the code of that round. Since round 2 Windows has only been checked by CI
-(round 6, commit `5ef1baf`): the GUI build compiles and passes clippy, vitest passes, but `cargo test` failed
-(fixed in round 6, not yet re-run) and the Windows-only integration tests, GUI, tray, toasts and installer
-have **not** been run on the latest code.
-
-Rounds and exact results: [docs/TEST_PLAN.md](docs/TEST_PLAN.md). Open review items:
-[docs/REVIEW_STATUS_AND_ACTIONS_2026-11-06.md](docs/REVIEW_STATUS_AND_ACTIONS_2026-11-06.md).
-Release gates: [docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md).
-
-See [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md).
-
-## Requirements
-
-* Rust (stable, MSVC toolchain) + Visual Studio Build Tools
-* Node.js 20+
-* WebView2 runtime (bundled with Windows 11)
-* Optional: WSL 2 with a distribution
-
-## Commands
-
-```powershell
-npm install
-npm run tauri dev                 # development
-npx tauri build --no-bundle       # release exe: src-tauri/target/release/agentdock.exe
-npm test                          # frontend tests
-cd src-tauri; cargo test          # Rust unit + integration tests (spawn real PowerShell/CMD/WSL)
-cargo test --no-default-features  # headless core only (also runs on Linux/WSL)
-```
-
-## Layout
-
-| Path | Role |
-|---|---|
-| `schemas/agentdock-event-v1.schema.json` | shared event contract (Rust ↔ Python prototype) + `examples/` fixtures |
-| `src-tauri/src/core/` | Rust core: `event`, `state` (StateEngine), `event_bus`, `session` (SessionManager), `process` (PTY/pipe), `meta` (agents/training), `notify` (NotificationManager), `resource` |
-| `src-tauri/src/supervisor.rs`, `rpc/` | Session Supervisor process and local RPC (server, client) |
-| `src-tauri/src/commands/` | GUI side: supervisor connection + Tauri commands |
-| `src-tauri/src/hook.rs` | `agentdock hook claude` forwarder |
-| `examples/train_demo.py` | demo training script emitting training JSONL |
-| `examples/train_log_demo.py` | demo training script writing a CSV log or TensorBoard event log |
-| `src-tauri/src/storage/` | StorageManager (SQLite) |
-| `src-tauri/src/workspace/` | WorkspaceManager (projects, WSL detection), `git` (status, worktrees) |
-| `src-tauri/src/adapters/` | shell, Claude hooks (+ installer), Codex JSONL, training JSONL / CSV, TensorBoard |
-| `src-tauri/src/security/` | secret masking, ANSI stripping |
-| `src-tauri/tests/` | integration tests |
-| `src/` | React UI (`pages/`, `components/`, `stores/`, `services/`, `types/`, `lib/`) |
-| `scripts/e2e-cdp.mjs` | GUI end-to-end test through WebView2 DevTools |
-| `docs/` | architecture, event schema, security, test plan/results |
-
-Data is stored in `%APPDATA%\dev.agentdock.app\agentdock.db`.
+컴퓨터 앱의 명령(`npm`, `cargo`)은 `desktop/`(Rust는 `desktop/src-tauri/`)에서 실행합니다.
