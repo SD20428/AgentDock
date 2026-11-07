@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, errorText } from "../../services/api";
 import type { CloneJob, CreateProjectInput, PlacementInput, RuntimeId, RuntimeSupport, WslStatus } from "../../types";
-import { PathPicker } from "../PathPicker";
+import { parseWslUnc, PathPicker } from "../PathPicker";
 import { PlacementForm } from "./PlacementForm";
 import { btn, btnPrimary, Field, input, Msg, RUNTIME_NAME } from "./ui";
 
@@ -107,10 +107,36 @@ export function CreateProjectForm({ wsl, runtimes, onCreated, onCancel }: { wsl:
           <input className={input} value={description} onChange={(e) => setDescription(e.target.value)} name="description" />
         </Field>
       </div>
+      {/^\//.test(path.trim()) && env === "windows" && /Windows/i.test(navigator.userAgent) && (wsl?.distros.length ?? 0) > 0 && (
+        <div className="rounded border border-amber-800 bg-amber-950/20 px-2 py-1 text-xs text-amber-200" role="status">
+          WSL 경로로 보입니다. 같은 경로가 여러 배포판에 있을 수 있어 자동으로 정하지 않습니다 — 배포판을 고르세요:{" "}
+          {wsl!.distros.map((d) => (
+            <button key={d} type="button" className="mx-0.5 rounded border border-amber-700 px-1.5 hover:bg-amber-900/40" onClick={() => (setEnv("wsl"), setDistro(d))}>
+              {d}
+              {d === wsl!.default_distro ? " (기본)" : ""}
+            </button>
+          ))}
+        </div>
+      )}
       <div className="grid grid-cols-1 gap-2 md:grid-cols-[2fr_auto_auto]">
         <Field label={mode === "clone" ? "clone 대상 폴더 (없거나 비어 있어야 함)" : "작업 폴더"}>
           <span className="flex gap-1">
-            <input className={`${input} font-mono`} value={path} onChange={(e) => setPath(e.target.value)} name="path" placeholder="C:\work\app 또는 /home/me/app" />
+            <input
+              className={`${input} font-mono`}
+              value={path}
+              onChange={(e) => setPath(e.target.value)}
+              onBlur={() => {
+                // A WSL share path names its distro: use it as the environment.
+                const unc = parseWslUnc(path);
+                if (unc) {
+                  setPath(unc.path);
+                  setEnv("wsl");
+                  setDistro(unc.distro);
+                }
+              }}
+              name="path"
+              placeholder="C:\work\app 또는 /home/me/app"
+            />
             <PathPicker
               mode="dir"
               value={path}

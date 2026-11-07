@@ -781,6 +781,7 @@ impl Support {
             label: format!("{} (AI 지원)", sup.label),
             mcp_role: Some("support"),
             builtin_tools: Some(""),
+            wsl_distro: None,
         })?;
         self.save_srun(run)?;
         let snap = self

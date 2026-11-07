@@ -380,10 +380,14 @@ impl Orchestrator {
         input: CreateProjectInput,
         workspace: &crate::workspace::WorkspaceManager,
     ) -> Result<Value, String> {
-        let env_kind = input
-            .environment
-            .clone()
-            .unwrap_or_else(|| "windows".into());
+        let mut input = input;
+        let (norm_path, env_kind, norm_distro) = crate::workspace::normalize_location(
+            &input.path,
+            input.environment.as_deref().unwrap_or("windows"),
+            input.wsl_distro.clone(),
+        )?;
+        input.path = norm_path;
+        input.wsl_distro = norm_distro;
         let runtime = input
             .default_runtime
             .clone()
@@ -1405,7 +1409,13 @@ impl Orchestrator {
             placements: self.list("placements", Some(project_id))?,
             tasks: self.list("tasks", Some(project_id))?,
             inbox: self.deliveries(project_id)?,
-            runtimes: RUNTIMES.iter().map(|r| runtime::support(r)).collect(),
+            runtimes: {
+                let wsl = Self::wsl_of(&project);
+                RUNTIMES
+                    .iter()
+                    .map(|r| runtime::support_in_env(r, wsl.as_deref(), false))
+                    .collect()
+            },
             runs,
             manager_busy,
             git_root,
@@ -1527,6 +1537,33 @@ impl Orchestrator {
             self.notify(&project.id);
         }
         Ok(())
+    }
+
+    /// WSL distro the project's processes run in (Windows only; on Linux
+    /// the app already runs inside the distro). No distro stored: the
+    /// default one, as the project screen shows it.
+    pub(crate) fn wsl_of(p: &Project) -> Option<String> {
+        if !cfg!(windows) || p.environment != "wsl" {
+            return None;
+        }
+        p.wsl_distro
+            .clone()
+            .filter(|d| !d.is_empty())
+            .or_else(|| crate::workspace::WorkspaceManager::detect_wsl().default_distro)
+    }
+
+    /// Folder check in the project's own environment (WSL share on Windows).
+    fn dir_exists(p: &Project, path: &str) -> bool {
+        match Self::wsl_of(p) {
+            Some(d) => crate::workspace::fs_browse::native(&crate::workspace::fs_browse::Loc {
+                env: "wsl".into(),
+                distro: Some(d),
+                path: path.to_string(),
+            })
+            .map(|x| x.is_dir())
+            .unwrap_or(false),
+            None => Path::new(path).is_dir(),
+        }
     }
 
     fn over_budget(p: &Project) -> Option<String> {
@@ -1765,7 +1802,8 @@ impl Orchestrator {
     ) -> Result<Option<String>, String> {
         let env = self.env()?;
         let placement = self.placement(t.placement_id.as_deref().unwrap_or(""))?;
-        let sup = runtime::support(&placement.runtime);
+        let wsl = Self::wsl_of(project);
+        let sup = runtime::support_in(&placement.runtime, wsl.as_deref());
         if !sup.available {
             return Err(sup.note);
         }
@@ -1773,6 +1811,8 @@ impl Orchestrator {
         let wt = self.ensure_worktree(project, t, &all)?;
         let root = wt.clone().unwrap_or_else(|| project.path.clone());
         let cwd = match &placement.work_path {
+            // A WSL path is a Linux path even when this is Windows.
+            Some(w) if wsl.is_some() => format!("{}/{}", root.trim_end_matches('/'), w.trim_start_matches('/')),
             Some(w) => Path::new(&root).join(w).display().to_string(),
             None => root.clone(),
         };
@@ -1788,7 +1828,7 @@ impl Orchestrator {
             }
             return Ok(None);
         }
-        if !Path::new(&cwd).is_dir() {
+        if !Self::dir_exists(project, &cwd) {
             return Err(format!("작업 경로가 없습니다: {cwd}"));
         }
         let previous = t.current_run_id.as_deref().and_then(|id| self.run(id).ok());
@@ -1847,6 +1887,7 @@ impl Orchestrator {
             label: sup.label.to_string(),
             mcp_role: None,
             builtin_tools: None,
+            wsl_distro: wsl.as_deref(),
         })?;
         // Persist the attempt before the process exists: a crash in between
         // leaves an attempt that is finalised as unknown, never a hidden process.
@@ -1939,7 +1980,7 @@ impl Orchestrator {
             }
         }
         let placement = self.placement(&mid)?;
-        let sup = runtime::support(&placement.runtime);
+        let sup = runtime::support_in(&placement.runtime, Self::wsl_of(project).as_deref());
         if !sup.available {
             let mut p = project.clone();
             let hold = format!("관리 AI를 실행할 수 없습니다: {}", sup.note);
@@ -2073,6 +2114,7 @@ impl Orchestrator {
             label: format!("{} (관리 AI)", runtime::support(&placement.runtime).label),
             mcp_role: None,
             builtin_tools: None,
+            wsl_distro: Self::wsl_of(project).as_deref(),
         }) {
             Ok(l) => l,
             Err(e) => return fail(&mut run, e),

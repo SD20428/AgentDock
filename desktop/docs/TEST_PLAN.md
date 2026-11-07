@@ -572,3 +572,20 @@ closes, so the phone can tell an intentional stop from a network loss. Real phon
   into: new project folder (also sets environment / distro, Git → "existing"), new session folder, training log
   file / TensorBoard folder, agent import file. Selecting never runs, writes or installs anything.
 * Unit test `fs_browse::tests` written, **not run**. No Windows / WSL-share check was possible here.
+
+## D-08 WSL / environment detection
+
+* Locations: `workspace::normalize_location` — a `\\wsl.localhost\<distro>\…` / `\\wsl$\…` path becomes
+  `wsl` + that distro + the Linux path (case kept); a Linux path for WSL without a distro is accepted only when one
+  distro exists, otherwise refused with the candidates (the same `/home/...` can exist in several distros);
+  Windows drive paths keep the chosen environment. WSL folders are checked through that distro's share on
+  Windows. The project form converts a pasted share path and asks for the distro for a bare `/...` path.
+* Runs of WSL projects on Windows: runtime CLI looked up **inside** the distro (`sh -lc 'command -v …'`, cached
+  60 s) — the host installation no longer stands in for it; launched as `wsl.exe -d <distro> --cd <linux cwd> -e
+  <cli> …` (structured args, `WSLENV` forwards the run variables); run files and the AgentDock executable are
+  given to the Linux CLI through the distro's own `wslpath -u` (only confirmed mappings). Display checks use
+  `wsl -l --running` and never boot a stopped distro ("중지됨" note); a run the user starts may boot it.
+* **Not done**: environment switching inside an interactive terminal (detecting `wsl` started from PowerShell from
+  process evidence); Git / worktrees for WSL projects on Windows still use the host view (such tasks run in the
+  shared folder, serially) and collected Git changes are not read through the share yet.
+* Tests `location_tests` written, **not run**; nothing was run on Windows.

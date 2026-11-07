@@ -85,6 +85,139 @@ pub fn find_program(name: &str) -> Option<PathBuf> {
     None
 }
 
+/// Run a command inside a WSL distro (Windows only), returning stdout.
+fn wsl_exec(distro: &str, args: &[&str]) -> Result<String, String> {
+    if !distro
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        || distro.is_empty()
+    {
+        return Err(format!("WSL 배포판 이름이 올바르지 않습니다: {distro}"));
+    }
+    let out = crate::workspace::hidden_command("wsl.exe")
+        .args(["-d", distro, "-e"])
+        .args(args)
+        .output()
+        .map_err(|e| format!("wsl.exe를 실행할 수 없습니다: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "WSL({distro}) 명령 실패: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// CLI inside a WSL distro (login shell PATH, e.g. ~/.local/bin). Cached
+/// for a minute: the support check runs on every board refresh.
+pub fn find_program_in_wsl(distro: &str, name: &str) -> Option<String> {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static CACHE: Mutex<Option<HashMap<String, (Instant, Option<String>)>>> = Mutex::new(None);
+    let key = format!("{distro}\0{name}");
+    if let Some((t, v)) = CACHE.lock().unwrap().as_ref().and_then(|m| m.get(&key)).cloned() {
+        if t.elapsed() < Duration::from_secs(60) {
+            return v;
+        }
+    }
+    let found = if cfg!(windows) {
+        wsl_exec(distro, &["sh", "-lc", &format!("command -v {name}")])
+            .ok()
+            .filter(|p| p.starts_with('/'))
+    } else {
+        // Running inside Linux / the distro itself.
+        find_program(name).map(|p| p.display().to_string())
+    };
+    CACHE
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .insert(key, (Instant::now(), found.clone()));
+    found
+}
+
+/// Windows path → the distro's own Linux path for it (`wslpath -u`), so only
+/// a mapping the distro confirms is used (automount roots differ).
+pub fn wslpath(distro: &str, win: &Path) -> Result<String, String> {
+    let s = win.display().to_string();
+    let p = wsl_exec(distro, &["wslpath", "-u", &s])?;
+    if p.starts_with('/') {
+        Ok(p)
+    } else {
+        Err(format!("WSL 경로로 바꿀 수 없습니다: {s}"))
+    }
+}
+
+/// Running WSL distros (`wsl.exe -l --running -q`, UTF-16 output). None:
+/// could not ask. Asking does not start anything.
+pub fn wsl_running() -> Option<Vec<String>> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let out = crate::workspace::hidden_command("wsl.exe")
+        .args(["-l", "--running", "-q"])
+        .output()
+        .ok()?;
+    let b = &out.stdout;
+    let text = if b.len() >= 2 && b.iter().skip(1).step_by(2).take(8).all(|x| *x == 0) {
+        let u: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        String::from_utf16_lossy(&u)
+    } else {
+        String::from_utf8_lossy(b).into_owned()
+    };
+    Some(
+        text.lines()
+            .map(|l| l.trim().trim_matches('\u{feff}').to_string())
+            .filter(|l| !l.is_empty())
+            .collect(),
+    )
+}
+
+/// Runtime support in a project's environment: inside the WSL distro for
+/// WSL projects on Windows (the host's installation says nothing about it).
+/// Display checks (`may_start: false`) never boot a stopped distro; a run
+/// the user started may (`true`).
+pub fn support_in_env(runtime: &str, wsl_distro: Option<&str>, may_start: bool) -> RuntimeSupport {
+    let mut s = support(runtime);
+    let Some(d) = wsl_distro.filter(|_| cfg!(windows)) else {
+        return s;
+    };
+    if !may_start {
+        if let Some(running) = wsl_running() {
+            if !running.iter().any(|r| r.eq_ignore_ascii_case(d)) {
+                s.available = false;
+                s.program = None;
+                s.note = format!(
+                    "WSL {d}이(가) 중지되어 있어 그 안의 {} 설치를 확인하지 않았습니다 (자동으로 시작하지 않음). 실행을 시작하면 배포판이 켜지고 그때 확인합니다.",
+                    s.label
+                );
+                return s;
+            }
+        }
+    }
+    let found = program_name(runtime).and_then(|n| find_program_in_wsl(d, n));
+    s.available = found.is_some();
+    s.program = found.map(|p| format!("{d}: {p}"));
+    s.note = if s.available {
+        format!("WSL {d} 안의 {} — wsl.exe로 실행합니다. {}", s.label, s.note)
+    } else {
+        format!(
+            "WSL {d} 안에서 {} CLI를 찾을 수 없습니다 (로그인 셸 PATH 기준). 그 배포판에 설치·로그인하세요.",
+            s.label
+        )
+    };
+    if s.verified {
+        s.verified_scope = format!("{} — WSL 프로젝트 실행은 미검증", s.verified_scope);
+    }
+    s
+}
+
+/// Support for starting a run (may start the distro).
+pub fn support_in(runtime: &str, wsl_distro: Option<&str>) -> RuntimeSupport {
+    support_in_env(runtime, wsl_distro, true)
+}
+
 pub fn program_name(runtime: &str) -> Option<&'static str> {
     match runtime {
         "claude_code" => Some("claude"),
@@ -221,6 +354,8 @@ pub struct LaunchInput<'a> {
     pub mcp_role: Option<&'a str>,
     /// Claude Code built-in tools (`--tools`); Some("") disables them all.
     pub builtin_tools: Option<&'a str>,
+    /// Run inside this WSL distro (Windows; `cwd` is then a Linux path).
+    pub wsl_distro: Option<&'a str>,
 }
 
 pub struct Launch {
@@ -228,7 +363,10 @@ pub struct Launch {
     pub adapter: &'static str,
 }
 
-fn agentdock_server(i: &LaunchInput) -> Value {
+/// `command` is the AgentDock executable as the runtime sees it (inside WSL:
+/// its `/mnt/...` path; the Windows executable runs through WSL interop and
+/// keeps reading the Windows data folder given in `--data-dir`).
+fn agentdock_server_with(i: &LaunchInput, command: String) -> Value {
     let mut args = vec![
         "mcp".to_string(),
         "--data-dir".into(),
@@ -241,7 +379,7 @@ fn agentdock_server(i: &LaunchInput) -> Value {
     }
     json!({
         "type": "stdio",
-        "command": i.exe.display().to_string(),
+        "command": command,
         "args": args,
     })
 }
@@ -340,19 +478,35 @@ pub fn build(i: &LaunchInput) -> Result<Launch, String> {
     for t in i.allowed_tools {
         valid_tool_rule(t)?;
     }
-    let program = program_name(i.runtime)
-        .and_then(find_program)
-        .ok_or_else(|| support(i.runtime).note)?;
+    let wsl = i.wsl_distro.filter(|_| cfg!(windows));
+    let program: PathBuf = match wsl {
+        Some(d) => PathBuf::from(
+            program_name(i.runtime)
+                .and_then(|n| find_program_in_wsl(d, n))
+                .ok_or_else(|| support_in(i.runtime, Some(d)).note)?,
+        ),
+        None => program_name(i.runtime)
+            .and_then(find_program)
+            .ok_or_else(|| support(i.runtime).note)?,
+    };
+    // Paths the Linux-side CLI must open: converted by the distro itself.
+    let lin = |p: &Path| -> Result<String, String> {
+        match wsl {
+            Some(d) => wslpath(d, p),
+            None => Ok(p.display().to_string()),
+        }
+    };
+    let exe_cmd = lin(i.exe)?;
     let env = vec![
         ("AGENTDOCK_RUN_ID".to_string(), i.run_id.to_string()),
         // `agentdock hook claude` stays quiet inside AgentDock-run sessions
         // (they report through their own stream; no duplicate observed session).
         ("AGENTDOCK_HOOK_SUPPRESS".to_string(), "1".to_string()),
     ];
-    match i.runtime {
+    let launch = match i.runtime {
         "claude_code" => {
             let mut servers = serde_json::Map::new();
-            servers.insert("agentdock".into(), agentdock_server(i));
+            servers.insert("agentdock".into(), agentdock_server_with(i, exe_cmd.clone()));
             for s in i.extra_servers {
                 let k = server_key(&s.name);
                 if k == "agentdock" {
@@ -382,10 +536,10 @@ pub fn build(i: &LaunchInput) -> Result<Launch, String> {
                 "stream-json".into(),
                 "--verbose".into(),
                 "--mcp-config".into(),
-                mcp.display().to_string(),
+                lin(&mcp)?,
                 "--strict-mcp-config".into(),
                 "--append-system-prompt-file".into(),
-                sys.display().to_string(),
+                lin(&sys)?,
                 "--permission-mode".into(),
                 mode.into(),
                 "--allowedTools".into(),
@@ -422,7 +576,7 @@ pub fn build(i: &LaunchInput) -> Result<Launch, String> {
                 m @ ("workspace-write" | "read-only") => m,
                 other => return Err(format!("Codex sandbox 모드가 아닙니다: {other}")),
             };
-            let srv = agentdock_server(i);
+            let srv = agentdock_server_with(i, exe_cmd.clone());
             let mut args = vec![
                 "exec".to_string(),
                 "--json".into(),
@@ -467,7 +621,30 @@ pub fn build(i: &LaunchInput) -> Result<Launch, String> {
             })
         }
         other => Err(format!("실행할 수 없는 런타임입니다: {other}")),
-    }
+    }?;
+    Ok(wrap_wsl(launch, wsl, i.cwd))
+}
+
+/// Inside a WSL distro: `wsl.exe -d <distro> --cd <linux cwd> -e <program> …`
+/// (no shell; arguments stay structured). WSLENV forwards the run variables.
+fn wrap_wsl(mut l: Launch, wsl: Option<&str>, cwd: &Path) -> Launch {
+    let Some(d) = wsl else { return l };
+    let mut args = vec![
+        "-d".to_string(),
+        d.to_string(),
+        "--cd".into(),
+        cwd.display().to_string(),
+        "-e".into(),
+        l.exec.program.clone(),
+    ];
+    args.append(&mut l.exec.args);
+    l.exec.args = args;
+    l.exec.program = "wsl.exe".into();
+    l.exec.env.push((
+        "WSLENV".into(),
+        "AGENTDOCK_RUN_ID/u:AGENTDOCK_HOOK_SUPPRESS/u".into(),
+    ));
+    l
 }
 
 #[cfg(test)]

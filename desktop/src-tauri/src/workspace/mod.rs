@@ -26,6 +26,54 @@ pub fn is_host_path(p: &str) -> bool {
 }
 use crate::storage::{Project, StorageManager};
 
+/// `\\wsl.localhost\<distro>\…` or `\\wsl$\<distro>\…` → (distro, Linux path).
+pub fn parse_wsl_unc(p: &str) -> Option<(String, String)> {
+    let t = p.trim().replace('/', "\\");
+    let low = t.to_ascii_lowercase();
+    let rest = if low.starts_with(r"\\wsl.localhost\") {
+        &t[r"\\wsl.localhost\".len()..]
+    } else if low.starts_with(r"\\wsl$\") {
+        &t[r"\\wsl$\".len()..]
+    } else {
+        return None;
+    };
+    let (distro, path) = match rest.split_once('\\') {
+        Some((d, p)) => (d, format!("/{}", p.replace('\\', "/").trim_end_matches('/'))),
+        None => (rest, "/".to_string()),
+    };
+    if distro.is_empty() {
+        return None;
+    }
+    Some((distro.to_string(), if path == "/" || path.is_empty() { "/".into() } else { path }))
+}
+
+/// Where a project lives: a WSL share path becomes `wsl` + its distro + the
+/// Linux path; a Linux path for WSL without a distro is resolved only when it
+/// is unambiguous (one distro) — otherwise the user picks (the same path can
+/// exist in several distros). Windows drive paths keep the chosen environment.
+pub fn normalize_location(
+    path: &str,
+    environment: &str,
+    distro: Option<String>,
+) -> Result<(String, String, Option<String>), String> {
+    if let Some((d, p)) = parse_wsl_unc(path) {
+        return Ok((p, "wsl".into(), Some(d)));
+    }
+    let distro = distro.filter(|d| !d.trim().is_empty());
+    if environment == "wsl" && distro.is_none() && cfg!(windows) && path.trim().starts_with('/') {
+        let w = WorkspaceManager::detect_wsl();
+        return match w.distros.len() {
+            0 => Err("설치된 WSL 배포판이 없습니다".into()),
+            1 => Ok((path.trim().to_string(), "wsl".into(), w.distros.first().cloned())),
+            _ => Err(format!(
+                "이 경로가 어느 WSL 배포판의 것인지 정할 수 없습니다 — 배포판을 선택하세요 (후보: {})",
+                w.distros.join(", ")
+            )),
+        };
+    }
+    Ok((path.trim().to_string(), environment.to_string(), distro))
+}
+
 /// Command that does not flash a console window on Windows.
 pub fn hidden_command(program: &str) -> Command {
     #[allow(unused_mut)]
@@ -186,7 +234,8 @@ impl WorkspaceManager {
         wsl_distro: Option<String>,
     ) -> Result<Project, String> {
         let name = name.trim();
-        let path = path.trim();
+        let (path_n, env_n, wsl_distro) = normalize_location(path, environment, wsl_distro)?;
+        let (path, environment) = (path_n.as_str(), env_n.as_str());
         if name.is_empty() || name.len() > 80 {
             return Err("프로젝트 이름은 1~80자여야 합니다".into());
         }
@@ -205,6 +254,20 @@ impl WorkspaceManager {
                 }
                 if !is_windows_path(path) && !path.starts_with('/') {
                     return Err("WSL 경로는 /로 시작해야 합니다".into());
+                }
+                // Checked inside that distro (its share), not on the host.
+                if cfg!(windows) && path.starts_with('/') {
+                    let loc = fs_browse::Loc {
+                        env: "wsl".into(),
+                        distro: wsl_distro.clone(),
+                        path: path.to_string(),
+                    };
+                    if !fs_browse::native(&loc).map(|p| p.is_dir()).unwrap_or(false) {
+                        return Err(format!(
+                            "WSL {}에 폴더가 없거나 배포판이 실행되지 않습니다: {path}",
+                            wsl_distro.as_deref().unwrap_or("(기본)")
+                        ));
+                    }
                 }
             }
             other => return Err(format!("unknown environment '{other}'")),
@@ -330,5 +393,26 @@ mod tests {
             Path::new(dir).is_dir(),
             "unregister must not delete the folder"
         );
+    }
+}
+
+#[cfg(test)]
+mod location_tests {
+    use super::*;
+
+    #[test]
+    fn wsl_share_paths_map_to_distro_and_linux_path() {
+        assert_eq!(
+            parse_wsl_unc(r"\\wsl.localhost\Ubuntu-22.04\home\Me\app"),
+            Some(("Ubuntu-22.04".into(), "/home/Me/app".into()))
+        );
+        assert_eq!(parse_wsl_unc(r"\\wsl$\Debian"), Some(("Debian".into(), "/".into())));
+        assert_eq!(parse_wsl_unc("//wsl.localhost/Ubuntu/srv/x/"), Some(("Ubuntu".into(), "/srv/x".into())));
+        assert_eq!(parse_wsl_unc(r"C:\work"), None);
+        assert_eq!(parse_wsl_unc("/home/me"), None);
+        let (p, e, d) = normalize_location(r"\\wsl.localhost\Ubuntu\home\me", "windows", None).unwrap();
+        assert_eq!((p.as_str(), e.as_str(), d.as_deref()), ("/home/me", "wsl", Some("Ubuntu")));
+        let (p, e, _) = normalize_location(r"C:\work", "windows", None).unwrap();
+        assert_eq!((p.as_str(), e.as_str()), (r"C:\work", "windows"));
     }
 }
