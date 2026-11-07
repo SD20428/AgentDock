@@ -491,3 +491,22 @@ reorganised into `desktop/` and `mobile/` in the same round (CI paths adjusted).
 * No TLS client test, no real phone, no LAN / Tailscale check, no Windows firewall / WSL port-forward check.
 * External (internet) connection: not implemented — relay / private-network choice still open.
 * The CI workflow paths were changed for `desktop/` and have not run yet.
+
+# Round 10 — update_d.md follow-ups (2026-11-08, build steps skipped by request)
+
+## D-01 cancel race (`failure_retry_cancel_and_recovery`: "timeout waiting for t2 run cancelled")
+
+Root cause (static analysis, not reproduced by running — builds/tests skipped by request): in
+`SessionManager::on_exit` the session is marked `live = false` (and the exit code stored) **before** the
+`session.stopped` event moves its state to `Stopped`. The orchestrator pump treats `!live` as "ended"; when it
+runs inside that window (more likely under parallel load), `finalize_run` sees a non-`Stopped` state with a
+non-zero / missing exit code and records the stopped run as **failed**. A finalised run is never revisited, so
+the test waits for `cancelled` forever. Product race, not only a test timing issue: a user cancel could be
+reported as a failure (and delivered to the manager as one).
+
+Fix: AgentDock records its own stop request on the run (`Run.stop_requested_at`, `stop_reason`) **before**
+killing the process (`Orchestrator::stop_run_locked`, used by cancel, stop manager, manager replacement and
+unregister). `finalize_run` maps a run with a recorded stop request to `cancelled` whatever exit state it
+observes (except a lost / disconnected session → `unknown`), and logs task id, run id, stop time, observed
+state, `live` and exit code when the two disagree. Not verified by running: the regression test is the
+existing `failure_retry_cancel_and_recovery`, which needs repeated parallel runs.

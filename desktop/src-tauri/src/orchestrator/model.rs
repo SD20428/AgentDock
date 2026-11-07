@@ -326,6 +326,11 @@ pub struct Run {
     pub status_reason: String,
     pub runtime_session_id: Option<String>,
     pub resumed_from: Option<String>,
+    /// AgentDock asked this run to stop (cancel / stop manager / unregister).
+    /// Finalisation honours it whatever exit state is observed: the process
+    /// exit and the session's "stopped" state are not recorded atomically.
+    pub stop_requested_at: Option<String>,
+    pub stop_reason: Option<String>,
     pub exit_code: Option<i64>,
     pub result: Option<RunResult>,
     /// Manager turns: deliveries this turn consumed.

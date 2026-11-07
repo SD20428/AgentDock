@@ -504,15 +504,30 @@ impl Orchestrator {
         let _g = self.lock.lock().unwrap();
         let mut n = 0;
         for r in self.list::<Run>("runs", Some(id))? {
-            if run_status::is_active(&r.status) {
-                if let Some(s) = &r.session_id {
-                    if self.sessions.stop(s).is_ok() {
-                        n += 1;
-                    }
-                }
+            if run_status::is_active(&r.status) && self.stop_run_locked(&r.id, "프로젝트 등록 해제")? {
+                n += 1;
             }
         }
         Ok(n)
+    }
+
+    /// Record the stop request on the run, then kill its process. Returns
+    /// whether a stop signal was sent. The record comes first so that a
+    /// finalisation racing with the exit still sees it (`finalize_run`).
+    fn stop_run_locked(&self, run_id: &str, reason: &str) -> Result<bool, String> {
+        let mut r = self.run(run_id)?;
+        if !run_status::is_active(&r.status) {
+            return Ok(false);
+        }
+        let Some(sid) = r.session_id.clone() else {
+            return Ok(false);
+        };
+        if r.stop_requested_at.is_none() {
+            r.stop_requested_at = Some(now_rfc3339());
+            r.stop_reason = Some(reason.to_string());
+            self.save_run(&r)?;
+        }
+        Ok(self.sessions.stop(&sid).is_ok())
     }
 
     // ------------------------------------------------------------ placements
@@ -761,9 +776,7 @@ impl Orchestrator {
                     )
                 } else if stop_active {
                     for r in &active {
-                        if let Some(s) = &r.session_id {
-                            let _ = self.sessions.stop(s);
-                        }
+                        let _ = self.stop_run_locked(&r.id, "관리 AI 교체");
                     }
                     format!("관리 AI \"{}\"를 교체하고 진행 중인 턴 {}개를 중지했습니다 (처리 전 전달 항목은 새 관리 AI에게 다시 전달됩니다).", old.name, active.len())
                 } else {
@@ -1074,14 +1087,8 @@ impl Orchestrator {
                 rep.already_finished.push(tid.clone());
             } else {
                 if let Some(rid) = x.current_run_id.clone() {
-                    if let Ok(r) = self.run(&rid) {
-                        if run_status::is_active(&r.status) {
-                            if let Some(s) = &r.session_id {
-                                if self.sessions.stop(s).is_ok() {
-                                    rep.stopped_runs.push(rid.clone());
-                                }
-                            }
-                        }
+                    if self.stop_run_locked(&rid, "작업 취소").unwrap_or(false) {
+                        rep.stopped_runs.push(rid.clone());
                     }
                 }
                 x.status = task_status::CANCELLED.into();
@@ -1267,12 +1274,11 @@ impl Orchestrator {
         let _g = self.lock.lock().unwrap();
         let mut n = 0;
         for r in self.list::<Run>("runs", Some(project_id))? {
-            if r.kind == "manager_turn" && run_status::is_active(&r.status) {
-                if let Some(s) = &r.session_id {
-                    if self.sessions.stop(s).is_ok() {
-                        n += 1;
-                    }
-                }
+            if r.kind == "manager_turn"
+                && run_status::is_active(&r.status)
+                && self.stop_run_locked(&r.id, "사용자가 관리 AI 중지")?
+            {
+                n += 1;
             }
         }
         let mut p = self.project(project_id)?;
@@ -2132,7 +2138,29 @@ impl Orchestrator {
         let (collected, runtime_session, started) = self.collect(&r, s.as_ref());
         let state = s.as_ref().map(|s| s.state);
         r.exit_code = collected.exit_code;
+        if r.stop_requested_at.is_some()
+            && !matches!(state, Some(SessionState::Stopped) | None | Some(SessionState::Disconnected))
+        {
+            // The process exit was observed before the session recorded the
+            // stop (see `stop_requested_at`): diagnostic trace, then cancelled.
+            eprintln!(
+                "[agentdock] run {} (task {:?}) stopped at {:?}: finalised with session state {:?}, live {:?}, exit {:?}",
+                r.id,
+                r.task_id,
+                r.stop_requested_at,
+                state.map(|x| x.as_str()),
+                s.as_ref().map(|s| s.live),
+                collected.exit_code
+            );
+        }
         r.status = match state {
+            Some(_) if r.stop_requested_at.is_some() && state != Some(SessionState::Disconnected) => {
+                r.status_reason = format!(
+                    "중지됨 ({})",
+                    r.stop_reason.as_deref().unwrap_or("사용자 요청")
+                );
+                run_status::CANCELLED.into()
+            }
             None => {
                 if r.status_reason.is_empty() {
                     r.status_reason = "실행 세션을 찾을 수 없습니다".into();
