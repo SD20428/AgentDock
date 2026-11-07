@@ -67,9 +67,20 @@
 
 1. 스냅샷(`status`/`projects/{id}`)의 `cursor`를 받습니다(스냅샷을 만들기 **전** 시점의 커서).
 2. `GET /v1/events?cursor=…` → `{"cursor","resync","items":[{"seq","at","kind","project_id","id","state"}]}`.
-   `kind`: `project`(작업·실행·inbox 변경) · `session`(세션 상태) · `support`(AI 지원 진단) · `resync`.
+   `kind`: `project`(작업·실행·inbox 변경) · `session`(세션 상태) · `support`(AI 지원 진단) · `resync` ·
+   `offline`(`state`: `shutdown` = Supervisor 종료, `remote_off` = 원격 연결 꺼짐, `restart` = 주소·포트 변경으로 재시작).
 3. 알림에는 내용이 없습니다. 해당 프로젝트 스냅샷을 다시 받으세요. 받은 `cursor`로 다음 요청을 이어갑니다. 변화가 없으면 25초 뒤 빈 `items`.
 4. `resync: true`(Supervisor 재시작, 보존 범위 2000건 초과, 서버 내부 누락) → 스냅샷부터 다시 받습니다.
+
+### 연결 상태 판단
+
+| 관찰 | 의미 | 표시 예 |
+|---|---|---|
+| `offline` 알림 수신 | 컴퓨터가 의도적으로 종료·원격 끔 | "컴퓨터 꺼짐 / 원격 꺼짐" |
+| 응답 없음·연결 실패·시간 초과 | 네트워크 단절, 절전, 비정상 종료 — 구분 불가 | "연결 안 됨 (마지막 응답 시각)" |
+| `401 device_revoked` | 등록 취소 | "다시 등록 필요" |
+
+`/v1/status`의 `server_time`과 마지막 성공 응답 시각을 함께 표시하세요. 컴퓨터 원격 부팅(절전 해제)은 지원하지 않습니다.
 
 ## 4. 쓰기 (`operate` 권한)
 
