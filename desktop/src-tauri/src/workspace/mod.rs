@@ -3,6 +3,7 @@
 //!
 //! Unregistering a project never deletes anything on disk.
 
+pub mod fs_browse;
 pub mod git;
 pub mod git_ops;
 

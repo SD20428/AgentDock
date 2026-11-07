@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { api, errorText } from "../services/api";
+import { PathPicker } from "./PathPicker";
 import { useApp } from "../stores/AppStore";
 import { CATEGORIES, CATEGORY_LABEL } from "../lib/sessionFilter";
 import type { AdapterId, ProjectInfo, SessionCategory, ShellKind, ShellOption, WorktreeView } from "../types";
@@ -125,7 +126,10 @@ export function NewSessionForm({ projects = [], defaultProjectId = null, onCreat
               ))}
             </select>
           ) : (
-            <input className={`${input} font-mono`} name="cwd" value={cwd} onChange={(e) => setCwd(e.target.value)} placeholder="작업 폴더 (선택)" />
+            <span className="flex gap-1">
+              <input className={`${input} font-mono`} name="cwd" value={cwd} onChange={(e) => setCwd(e.target.value)} placeholder="작업 폴더 (선택)" />
+              <PathPicker mode="dir" value={cwd} projects={projects} onPick={(x) => setCwd(x.path)} />
+            </span>
           )}
           <select className={input} value={projectId} onChange={(e) => setProjectId(e.target.value)} name="project">
             <option value="">프로젝트 없음</option>
@@ -148,14 +152,23 @@ export function NewSessionForm({ projects = [], defaultProjectId = null, onCreat
             <option value="agentdock_jsonl">AgentDock Event JSONL (파이프)</option>
           </select>
           {isTraining ? (
-            <input
-              className={`${input} font-mono`}
-              name="log_file"
-              value={logFile}
-              onChange={(e) => setLogFile(e.target.value)}
-              placeholder={logPlaceholder}
-              required={mode !== "training_jsonl"}
-            />
+            <span className="flex gap-1">
+              <input
+                className={`${input} font-mono`}
+                name="log_file"
+                value={logFile}
+                onChange={(e) => setLogFile(e.target.value)}
+                placeholder={logPlaceholder}
+                required={mode !== "training_jsonl"}
+              />
+              <PathPicker
+                mode={mode === "training_tensorboard" ? "dir" : "file"}
+                value={logFile}
+                exts={mode === "training_csv" ? ["csv"] : mode === "training_jsonl" ? ["jsonl", "json", "log"] : []}
+                onPick={(x) => setLogFile(x.path)}
+                label={mode === "training_tensorboard" ? "로그 폴더 찾기" : "로그 파일 찾기"}
+              />
+            </span>
           ) : (
             <span className="self-center text-xs text-slate-500">
               {mode === "codex_jsonl"

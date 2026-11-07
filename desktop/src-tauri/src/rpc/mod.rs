@@ -374,6 +374,7 @@ pub fn dispatch(
         m if m.starts_with("orch_") || ORCH_METHODS.contains(&m) => orch_dispatch(core, m, p),
         m if m.starts_with("support_") => support_dispatch(core, m, p),
         m if m.starts_with("remote_") => remote_dispatch(core, m, p),
+        m if m.starts_with("fs_") || m.starts_with("paths_") => fs_dispatch(core, m, p),
         m if (m.starts_with("git_") && m != "git_changes")
             || m == "repo_overview"
             || m == "merge_preview"
@@ -654,6 +655,66 @@ fn support_dispatch(core: &Arc<AppCore>, method: &str, p: &Value) -> Result<Valu
             &p_str(p, "tool")?,
             p.get("args").unwrap_or(&Value::Null),
         ),
+        other => Err(format!("unknown method '{other}'")),
+    }
+}
+
+/// Path pickers: read-only browsing on the host or in a WSL distro, and the
+/// recent / favourite locations.
+fn fs_dispatch(core: &Arc<AppCore>, method: &str, p: &Value) -> Result<Value, String> {
+    use crate::workspace::fs_browse::{self as fb, Loc, SavedPaths};
+    let loc = || -> Result<Loc, String> { p_val::<Loc>(p, "loc") };
+    let saved = || -> SavedPaths {
+        core.storage
+            .get_setting("paths")
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    };
+    let store = |s: &SavedPaths| -> Result<(), String> {
+        core.storage
+            .set_setting("paths", &serde_json::to_string(s).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())
+    };
+    match method {
+        "fs_roots" => to_value(fb::roots(
+            &p_opt(p, "env").unwrap_or_else(|| "host".into()),
+            p_opt(p, "distro").as_deref(),
+        )),
+        "fs_list" => to_value(fb::list(
+            &loc()?,
+            p.get("files").and_then(Value::as_bool).unwrap_or(true),
+            &p_list(p, "exts")
+                .into_iter()
+                .map(|e| e.trim_start_matches('.').to_lowercase())
+                .collect::<Vec<_>>(),
+        )?),
+        "fs_check" => to_value(fb::check(&loc()?)),
+        "fs_search" => to_value(fb::search(
+            &loc()?,
+            &p_str(p, "query")?,
+            p.get("files").and_then(Value::as_bool).unwrap_or(true),
+            p.get("max_results").and_then(Value::as_u64).unwrap_or(200) as usize,
+            p.get("max_secs").and_then(Value::as_u64).unwrap_or(5),
+        )?),
+        "paths_get" => to_value(saved()),
+        "paths_touch" => {
+            let mut s = saved();
+            s.touch(loc()?, &p_opt(p, "kind").unwrap_or_else(|| "dir".into()));
+            store(&s)?;
+            to_value(s)
+        }
+        "paths_favorite" => {
+            let mut s = saved();
+            s.favorite(
+                loc()?,
+                &p_opt(p, "kind").unwrap_or_else(|| "dir".into()),
+                p.get("on").and_then(Value::as_bool).unwrap_or(true),
+            );
+            store(&s)?;
+            to_value(s)
+        }
         other => Err(format!("unknown method '{other}'")),
     }
 }

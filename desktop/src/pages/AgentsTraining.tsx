@@ -8,6 +8,7 @@ import { isTrainingSession } from "../lib/sessionFilter";
 import { api, errorText } from "../services/api";
 import { useApp } from "../stores/AppStore";
 import { PlacementForm } from "../components/project/PlacementForm";
+import { PathPicker } from "../components/PathPicker";
 import type { AgentAsset, AssetInput, AssetKind, AssetRuntime, ImportOutcome, Placement, ProjectInfo, RuntimeSupport, SourceCandidate } from "../types";
 
 const KIND_LABEL: Record<AssetKind, string> = { agent: "에이전트·서브에이전트 정의", tool: "에이전트 도구" };
@@ -484,7 +485,10 @@ function ImportPanel({ projects, onDone, onClose }: { projects: ProjectInfo[]; o
           같은 파일의 같은 항목을 다시 가져오면 새로 만들지 않고, 내용이 같으면 "변경 없음", 달라졌으면 기존 자산을 갱신합니다. 1MB 이하 UTF-8 파일만 지원합니다.
         </div>
       </div>
-      <input className={`${input} font-mono`} value={path} onChange={(e) => setPath(e.target.value)} placeholder="가져올 파일 경로 — 예: C:\proj\.claude\agents\reviewer.md" required data-import-path />
+      <div className="flex gap-1">
+        <input className={`${input} font-mono`} value={path} onChange={(e) => setPath(e.target.value)} placeholder="가져올 파일 경로 — 예: C:\proj\.claude\agents\reviewer.md" required data-import-path />
+        <PathPicker mode="file" value={path} exts={["md", "json", "toml", "txt"]} onPick={(x) => setPath(x.path)} />
+      </div>
       <div className="flex flex-wrap items-center gap-4 text-sm text-slate-300">
         <label className="flex items-center gap-1.5">
           <input type="radio" checked={mode === "copy"} onChange={() => setMode("copy")} />

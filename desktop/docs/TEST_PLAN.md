@@ -556,3 +556,19 @@ closes, so the phone can tell an intentional stop from a network loss. Real phon
   upgraded (environment change left to the user). CI uses `node-version: 22` (latest 22.x).
 * Splitting the large orchestrator / support modules and screens is **deferred** on purpose: update_d.md asks to
   do it only after the behaviour is verified, and nothing in this round was compiled or run.
+
+## D-07 folder / file pickers
+
+* Backend `workspace::fs_browse` (RPC `fs_roots`, `fs_list`, `fs_check`, `fs_search`, `paths_get/touch/favorite`):
+  read-only listing (folders first, ≤ 3000 entries, symlinks marked, hidden flag, extension filter), check (exists,
+  dir/file, readable, symlink, Git root; `not_found` / `permission_denied` / `invalid`), bounded name search from the
+  current folder (≥ 2 chars, ≤ 500 results / 50 000 entries / depth 12 / ≤ 20 s, skips `.git` `node_modules`
+  `target` `.venv` `__pycache__`, symlinked folders not followed, reports why it stopped), recent (20) and
+  favourite (50) locations in `settings['paths']`. Locations are `{env: host|wsl, distro, path}`; on Windows WSL
+  paths are read through `\\wsl.localhost\<distro>\…`, and Linux paths keep their case.
+* UI `PathPicker`: Windows OS dialog (tauri-plugin-dialog 2, `dialog:default`) for host paths; in-app browser
+  for host and every WSL distro with start locations, favourites, recents, registered projects, search with
+  progress / cancel / limits; a `\\wsl.localhost\…` path opens in its distro. Cancelling keeps the field. Wired
+  into: new project folder (also sets environment / distro, Git → "existing"), new session folder, training log
+  file / TensorBoard folder, agent import file. Selecting never runs, writes or installs anything.
+* Unit test `fs_browse::tests` written, **not run**. No Windows / WSL-share check was possible here.

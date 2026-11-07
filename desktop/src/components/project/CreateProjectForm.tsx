@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, errorText } from "../../services/api";
 import type { CloneJob, CreateProjectInput, PlacementInput, RuntimeId, RuntimeSupport, WslStatus } from "../../types";
+import { PathPicker } from "../PathPicker";
 import { PlacementForm } from "./PlacementForm";
 import { btn, btnPrimary, Field, input, Msg, RUNTIME_NAME } from "./ui";
 
@@ -108,7 +109,22 @@ export function CreateProjectForm({ wsl, runtimes, onCreated, onCancel }: { wsl:
       </div>
       <div className="grid grid-cols-1 gap-2 md:grid-cols-[2fr_auto_auto]">
         <Field label={mode === "clone" ? "clone 대상 폴더 (없거나 비어 있어야 함)" : "작업 폴더"}>
-          <input className={`${input} font-mono`} value={path} onChange={(e) => setPath(e.target.value)} name="path" placeholder="C:\work\app 또는 /home/me/app" />
+          <span className="flex gap-1">
+            <input className={`${input} font-mono`} value={path} onChange={(e) => setPath(e.target.value)} name="path" placeholder="C:\work\app 또는 /home/me/app" />
+            <PathPicker
+              mode="dir"
+              value={path}
+              env={env === "wsl" ? "wsl" : "host"}
+              distro={env === "wsl" ? distro || null : null}
+              wsl={wsl}
+              onPick={(x) => {
+                setPath(x.path);
+                setEnv(x.env === "wsl" ? "wsl" : "windows");
+                if (x.env === "wsl" && x.distro) setDistro(x.distro);
+                if (x.check?.git_root && mode !== "clone") setMode("existing");
+              }}
+            />
+          </span>
         </Field>
         <Field label="환경">
           <select className={input} value={env} onChange={(e) => setEnv(e.target.value as "windows" | "wsl")} name="environment">

@@ -1011,3 +1011,57 @@ export interface RemotePairing {
   payload: string;
   qr_svg: string;
 }
+
+// ---- path picker (workspace/fs_browse) ----
+
+export interface FsLoc {
+  env: "host" | "wsl";
+  distro: string | null;
+  path: string;
+}
+
+export interface FsEntry {
+  name: string;
+  path: string;
+  kind: "dir" | "file" | "symlink_dir" | "symlink_file" | "other";
+  size: number | null;
+  hidden: boolean;
+}
+
+export interface FsListing {
+  loc: FsLoc;
+  parent: string | null;
+  entries: FsEntry[];
+  truncated: boolean;
+}
+
+export interface FsCheck {
+  loc: FsLoc;
+  exists: boolean;
+  kind: "dir" | "file" | "none";
+  readable: boolean;
+  symlink: boolean;
+  git_root: string | null;
+  error: string | null;
+}
+
+export interface FsSearch {
+  loc: FsLoc;
+  query: string;
+  results: FsEntry[];
+  scanned: number;
+  truncated: boolean;
+  stopped_by: "results" | "entries" | "time" | null;
+  skipped_dirs: string[];
+}
+
+export interface SavedPath {
+  loc: FsLoc;
+  kind: "dir" | "file";
+  at: string;
+}
+
+export interface SavedPaths {
+  recent: SavedPath[];
+  favorites: SavedPath[];
+}

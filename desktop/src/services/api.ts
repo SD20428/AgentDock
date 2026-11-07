@@ -38,6 +38,11 @@ import type {
   SupportRun,
   SupportState,
   RemoteConfig,
+  FsCheck,
+  FsListing,
+  FsLoc,
+  FsSearch,
+  SavedPaths,
   RemoteDevice,
   RemotePairing,
   RemoteState,
@@ -196,6 +201,14 @@ export const api = {
   supportPropose: (diagnosisId: string, action: string, taskId: string | null, text?: string) =>
     rpc<SupportAction>("support_propose", { diagnosis_id: diagnosisId, action, task_id: taskId, text: text ?? null }),
   supportDecide: (id: string, decision: "approve" | "hold" | "reject", key: string) => rpc<SupportAction>("support_decide", { id, decision, key }),
+  // ---- path picker (read-only browsing, host or WSL) ----
+  fsRoots: (env: string, distro: string | null) => rpc<Array<{ label: string; path: string }>>("fs_roots", { env, distro }),
+  fsList: (loc: FsLoc, files: boolean, exts: string[] = []) => rpc<FsListing>("fs_list", { loc, files, exts }),
+  fsCheck: (loc: FsLoc) => rpc<FsCheck>("fs_check", { loc }),
+  fsSearch: (loc: FsLoc, query: string, files: boolean) => rpc<FsSearch>("fs_search", { loc, query, files }),
+  pathsGet: () => rpc<SavedPaths>("paths_get"),
+  pathsTouch: (loc: FsLoc, kind: "dir" | "file") => rpc<SavedPaths>("paths_touch", { loc, kind }),
+  pathsFavorite: (loc: FsLoc, kind: "dir" | "file", on: boolean) => rpc<SavedPaths>("paths_favorite", { loc, kind, on }),
   // ---- phone connection (owner side) ----
   remoteState: () => rpc<RemoteState>("remote_state"),
   remoteSetConfig: (config: RemoteConfig) => rpc<RemoteState>("remote_set_config", { config }),
