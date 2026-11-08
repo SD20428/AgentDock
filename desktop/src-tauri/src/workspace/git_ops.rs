@@ -1158,8 +1158,11 @@ mod tests {
         assert_eq!(files, vec!["f.txt".to_string()]);
         abort_operation(&b).unwrap();
         assert_eq!(operation_state(&b).0, None);
+        // Checked-out content may be CRLF on Windows (core.autocrlf).
         assert_eq!(
-            std::fs::read_to_string(b.join("f.txt")).unwrap(),
+            std::fs::read_to_string(b.join("f.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
             "from b\n"
         );
 
