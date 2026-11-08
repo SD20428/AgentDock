@@ -25,7 +25,7 @@ Copy the record table for each release candidate.
 | G12 | Real training writers | PyTorch `torch.utils.tensorboard` and TF2 `tf.summary` logs followed; training JSONL demo with 50 epochs | TC-05: points, loss chart, progress only with totals |
 | G13 | Event failures | TC-08 on the GUI: malformed JSON lines, duplicate events, supervisor killed and restarted while a Claude session runs (session reconnects on the next hook) | UI keeps working, states as in EVENT_SCHEMA.md |
 | G14 | Performance | 5 sessions × high output + hook events; measure event → UI display latency and memory of GUI + supervisor | p95 ≤ 1 s; memory recorded |
-| G15 | Security spot checks | `supervisor.json` / data dir permissions (Unix 0600/0700; Windows per-user AppData); secrets in a test hook payload are masked in DB, export and UI; no outbound connection from AgentDock processes during a session | as in SECURITY.md |
+| G15 | Security spot checks | `supervisor.json` / data dir permissions (Unix 0600/0700; Windows per-user AppData); secrets in a test hook payload are masked in DB, export and UI; no unexpected outbound connection from desktop processes during a session (user-started CLIs excluded); separately verify the enabled remote HTTPS listener and Android requests | as in SECURITY.md |
 
 ## Record (per release candidate)
 

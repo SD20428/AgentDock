@@ -37,7 +37,7 @@ Verification differs per feature and platform — "implemented" is not "verified
 | Review fixes: project attribution, lifecycle metadata, restore, reconnect, supervisor lock, RPC limits | yes | **no** (CI compile only, 6) | yes (5) |
 | Project work: orchestrator, manager AI, placements, task tree, MCP delegation, Git ops, DB v4 | yes | **no** (GUI feature not built; UI rendered in headless Chrome from recorded data only) | yes (7) — incl. real Claude Code end to end; Codex runtime **not** verified |
 | update_d.md D-01–D-09 (cancel race, usage/budget, pickers, WSL runs, AI identification, …) | yes | **no** | **no** — not compiled or tested (round 10) |
-| Phone connection (remote API v1, pairing, devices, DB v6) | yes — desktop side only, mobile app not built | **no** | **no** — not compiled or tested yet (round 9) |
+| Phone connection (remote API v1, pairing, devices, DB v6) | yes — desktop API and Android client implemented; APK/device verification pending | **no** | **no** — not compiled or tested yet (round 9) |
 | AI support: diagnoses, support MCP tools, proposals / approval / verification, DB v5 | yes | **no** | yes (8) — incl. real Claude Code as support AI; UI not clicked through in a real window; Codex as support AI **not** verified |
 
 "Windows 11 verified" refers to the code of that round. Since round 2 Windows has only been checked by CI
@@ -54,14 +54,14 @@ See [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md).
 ## Requirements
 
 * Rust (stable, MSVC toolchain) + Visual Studio Build Tools
-* Node.js 20+
+* Node.js 22.12+
 * WebView2 runtime (bundled with Windows 11)
 * Optional: WSL 2 with a distribution
 
 ## Commands
 
 ```powershell
-npm install
+npm ci
 npm run tauri dev                 # development
 npx tauri build --no-bundle       # release exe: src-tauri/target/release/agentdock.exe
 npm test                          # frontend tests

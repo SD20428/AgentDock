@@ -3,7 +3,7 @@
 $ErrorActionPreference = "Continue"
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 $env:Path = [Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [Environment]::GetEnvironmentVariable("Path","User")
-$W = "C:\Users\09042\AgentDockE2E"
+$W = Join-Path $env:USERPROFILE "AgentDockE2E"
 $setup = Get-ChildItem "$W\inst" -Recurse -Filter "*setup.exe" | Select-Object -First 1
 
 function Check($name, $ok, $detail = "") { "{0}  {1}{2}" -f $(if ($ok) {"PASS"} else {"FAIL"}), $name, $(if ($detail) {"  - $detail"} else {""}) }

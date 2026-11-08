@@ -25,7 +25,8 @@
   (Settings) and limited to an ANSI-stripped, masked 16 KB tail per session.
 * **Retention**: events older than the configured retention (default 30 days) are pruned on start.
 * **Network**: AgentDock itself (GUI, supervisor, hook forwarder) makes no outbound network connections; its
-  only socket is the supervisor's RPC listener on 127.0.0.1. CSP restricts the webview to local assets and IPC.
+  local RPC listener binds to 127.0.0.1. Enabling Phone connection adds a separate inbound HTTPS listener
+  (see below); the Android client makes HTTPS requests to the paired computer. CSP restricts the webview to local assets and IPC.
   This does **not** restrict the processes the user starts in AgentDock sessions (shells, Claude Code, Codex,
   training scripts) — they have the user's normal network access.
 * **Git**: reads `rev-parse`, `status --porcelain`, `worktree list`, `show-ref`, `check-ref-format`.

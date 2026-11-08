@@ -4,7 +4,7 @@
 
 ## 1. 실행 환경 준비
 
-GUI 테스트는 Windows PowerShell에서 진행한다. 현재 WSL 경로(`/home/sydhe/AgentManageDock`)에서 실행하는 Linux headless 테스트와 구분한다.
+GUI 테스트는 Windows PowerShell에서 진행한다. 현재 WSL 경로(`<repository>`)에서 실행하는 Linux headless 테스트와 구분한다.
 
 준비물:
 
@@ -189,7 +189,7 @@ Windows 전용 테스트가 실제로 실행됐는지 테스트 수와 로그를
 Windows GUI 준비 전에도 현재 WSL 작업 폴더에서 실행할 수 있다.
 
 ```bash
-cd /home/sydhe/AgentManageDock/src-tauri
+cd <repository>/desktop/src-tauri
 cargo fmt --check
 cargo clippy --no-default-features --all-targets -- -D warnings
 cargo test --no-default-features

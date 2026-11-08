@@ -289,10 +289,10 @@ Claude가 `sleep 25`를 백그라운드로 실행했기 때문에 재시작 후 
 | OS | Windows 10.0.26200 (호스트 이름 `뇨옫` — `host_id: windows-뇨옫`은 정상값이다. 콘솔 코드페이지 때문에 깨져 보였을 뿐 결함이 아님) |
 | 실행 파일 | CI run 42211639783(`b463953`)의 `agentdock.exe` artifact. `e0a444d`는 테스트·문서만 바꿨으므로 제품 코드가 같음 |
 | 런타임 | WebView2 156.0.4314.58, Node.js v26.13.0 (Windows, 사용자 설치) |
-| 격리 | `AGENTDOCK_DATA_DIR=C:\Users\09042\AgentDockE2E\data`, `AGENTDOCK_CLAUDE_SETTINGS`도 임시 파일. 사용자의 실제 AgentDock 데이터와 Claude 설정은 건드리지 않음 |
-| 저장소 사본 | 당시 예시·테스트 파일을 `git archive`로 복사(사용자용 예시 폴더는 이후 제거) → `C:\Users\09042\AgentDockE2E\repo` |
+| 격리 | `AGENTDOCK_DATA_DIR=%USERPROFILE%\AgentDockE2E\data`, `AGENTDOCK_CLAUDE_SETTINGS`도 임시 파일. 사용자의 실제 AgentDock 데이터와 Claude 설정은 건드리지 않음 |
+| 저장소 사본 | 당시 예시·테스트 파일을 `git archive`로 복사(사용자용 예시 폴더는 이후 제거) → `%USERPROFILE%\AgentDockE2E\repo` |
 | 구동 | `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9333`으로 GUI 실행, Windows의 Node로 CDP 스크립트 실행 (WSL은 NAT 모드라 Windows의 localhost에 접근할 수 없어 WSL Node는 사용할 수 없음) |
-| 증거 | 스크린샷 15장과 `results.json`: `C:\Users\09042\AgentDockE2E\screens` |
+| 증거 | 스크린샷 15장과 `results.json`: `%USERPROFILE%\AgentDockE2E\screens` |
 
 ### 11.2 GUI E2E — `node scripts\e2e-cdp.mjs` → 37/43
 
@@ -363,7 +363,7 @@ Claude가 `sleep 25`를 백그라운드로 실행했기 때문에 재시작 후 
 
 ### 11.7 정리
 
-테스트가 끝난 뒤 만든 GUI·supervisor 프로세스는 모두 종료했다(`agentdock` 프로세스 0개). 테스트 데이터와 스크린샷은 `C:\Users\09042\AgentDockE2E`에 남겨 두었다. 측정 스크립트 `scripts/perf-cdp.mjs`, `scripts/g6-cdp.mjs`는 저장소에 추가했다.
+테스트가 끝난 뒤 만든 GUI·supervisor 프로세스는 모두 종료했다(`agentdock` 프로세스 0개). 테스트 데이터와 스크린샷은 `%USERPROFILE%\AgentDockE2E`에 남겨 두었다. 측정 스크립트 `scripts/perf-cdp.mjs`, `scripts/g6-cdp.mjs`는 저장소에 추가했다.
 
 ## 12. 최신 GitHub Actions — 전체 PASS
 
@@ -433,7 +433,7 @@ C: 여유 공간: 설치 전 137.0 GB → Python 삭제 후 136.6 GB(차이는 �
 
 | 삭제 대상 | 만든 시점 | 크기 | 결과 |
 |---|---|---|---|
-| `C:\Users\09042\AgentDockE2E` (CI exe·설치 파일, 저장소 사본, 테스트 데이터 폴더 5개, 스크린샷) | 2026-11-06 21:12 (테스트 시작) | 36.3 MB | 삭제됨 |
+| `%USERPROFILE%\AgentDockE2E` (CI exe·설치 파일, 저장소 사본, 테스트 데이터 폴더 5개, 스크린샷) | 2026-11-06 21:12 (테스트 시작) | 36.3 MB | 삭제됨 |
 | `%LOCALAPPDATA%\dev.agentdock.app` (테스트 GUI가 만든 WebView2 프로필) | 2026-11-06 21:12 (테스트 GUI 첫 실행; 이전에는 없었음) | 68.7 MB | 삭제됨 |
 
 삭제 전 `agentdock` 프로세스 0개를 확인했다. 삭제 후 C: 여유 공간은 136.7 GB(98.4 MB 회수, 측정 오차 포함). Git은 사용자 결정에 따라 남겨 두었고, Python은 §13에서 이미 삭제했다.
