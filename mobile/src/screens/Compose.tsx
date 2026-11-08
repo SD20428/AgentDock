@@ -1,6 +1,7 @@
 // M-04 목표 전달 / 작업 시작
 import { useEffect, useState, type ReactNode } from "react";
 import { useNav } from "../App";
+import { aiLabel } from "../api/ai";
 import { describeError } from "../api/client";
 import type { RemoteRequest, RequestKind } from "../api/contract";
 import { RequestLine } from "../components/Control";
@@ -40,7 +41,7 @@ export function GoalScreen({ projectId }: { projectId: string }) {
       summary={
         <>
           <dt>대상</dt>
-          <dd>{project.manager.name} ({project.manager.runtime}){project.manager.busy ? " — 현재 작업 중, inbox에 대기" : ""}</dd>
+          <dd>{project.manager.name} ({aiLabel(project.manager.runtime).text}){project.manager.busy ? " — 현재 작업 중, inbox에 대기" : ""}</dd>
           <dt>목표</dt>
           <dd className="break">{goal}</dd>
           {acceptance && (<><dt>완료 조건</dt><dd className="break">{acceptance}</dd></>)}
@@ -82,7 +83,8 @@ export function StartTaskScreen({ projectId, parentTaskId }: { projectId: string
   if (!project) return <Empty>프로젝트를 찾을 수 없습니다.</Empty>;
   if (!board) return <Empty>작업자 목록을 불러오는 중…</Empty>;
   const workers = board.placements.filter((p) => p.role === "worker" && !p.retired);
-  const chosen = workers.find((w) => w.id === placementId);
+  // M-09: a single candidate is used as is; the choice is only asked for when there are several.
+  const chosen = workers.find((w) => w.id === placementId) ?? (workers.length === 1 ? workers[0] : undefined);
   const parent = parentTaskId ? board.tasks[parentTaskId] : null;
 
   return (
@@ -98,12 +100,12 @@ export function StartTaskScreen({ projectId, parentTaskId }: { projectId: string
       build={() => ({
         kind: "start_task",
         project_id: projectId,
-        body: { title: title.trim(), instructions: instructions.trim(), acceptance: acceptance.trim(), constraints: constraints.trim(), placement_id: placementId, parent_task_id: parentTaskId },
+        body: { title: title.trim(), instructions: instructions.trim(), acceptance: acceptance.trim(), constraints: constraints.trim(), placement_id: chosen?.id ?? "", parent_task_id: parentTaskId },
       })}
       summary={
         <>
           <dt>작업자</dt>
-          <dd>{chosen?.name} ({chosen?.runtime})</dd>
+          <dd>{chosen?.name} ({aiLabel(chosen?.runtime).text}{chosen?.generic ? " · 임시 작업자" : ""})</dd>
           {parent && (<><dt>상위 작업</dt><dd>{parent.title}</dd></>)}
           <dt>제목</dt>
           <dd>{title}</dd>
@@ -117,17 +119,17 @@ export function StartTaskScreen({ projectId, parentTaskId }: { projectId: string
       {parent && <div className="small muted" style={{ marginBottom: 8 }}>상위 작업: {parent.title}</div>}
       <label className="field">
         <span>작업자 (컴퓨터에 등록된 배치)</span>
-        <select className="text" value={placementId} onChange={(e) => setPlacementId(e.target.value)}>
+        <select className="text" value={chosen?.id ?? ""} onChange={(e) => setPlacementId(e.target.value)}>
           <option value="">선택</option>
           {workers.map((w) => (
             <option key={w.id} value={w.id}>
-              {w.name} · {w.runtime}{w.model ? ` · ${w.model}` : ""}
+              {w.name} · {aiLabel(w.runtime).text}{w.model ? ` · ${w.model}` : ""}{w.generic ? " · 임시" : ""}
             </option>
           ))}
         </select>
       </label>
       {workers.length === 0 && <div className="small muted">이 프로젝트에 배치된 작업자가 없습니다. 컴퓨터에서 배치하거나 관리 AI에 목표를 전달하세요.</div>}
-      {chosen && <div className="small muted">런타임 사용 가능 여부는 컴퓨터가 실행할 때 확인합니다(원격 API v1은 런타임 상태를 제공하지 않음).</div>}
+      {chosen && <div className="small muted">AI 종류는 컴퓨터의 배치 설정입니다. 사용 가능 여부와 실행 환경(Windows·WSL)은 컴퓨터가 실행할 때 확인합니다(원격 API v1은 감지 결과를 제공하지 않음).</div>}
       {chosen && <div className="small muted" style={{ marginBottom: 8 }}>{chosen.roleDescription}</div>}
       <label className="field">
         <span>제목</span>

@@ -123,7 +123,7 @@ export function mapRun(r: WireRun, projectId: string): Run {
 }
 
 export function mapPlacement(p: WireProject["placements"][number]): Placement {
-  return { id: p.id, role: p.role, name: p.name, roleDescription: p.role_description, runtime: p.runtime, model: p.model, retired: p.retired };
+  return { id: p.id, role: p.role, name: p.name, roleDescription: p.role_description, runtime: p.runtime, model: p.model, generic: !!p.generic, retired: p.retired };
 }
 
 /** Counts are recomputed from the snapshot itself so the board header matches the tree. */

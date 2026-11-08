@@ -25,6 +25,7 @@ export const ERROR_CODES = [
   "unsupported_version",
   "pairing_expired", // QR `exp` already passed (checked before contacting the computer)
   "pinning_unavailable", // this runtime cannot verify the certificate fingerprint
+  "certificate_mismatch", // the server certificate is not the one in the QR (wrong computer or re-created certificate)
 ] as const;
 export type ErrorCode = (typeof ERROR_CODES)[number];
 
@@ -69,6 +70,8 @@ export interface Placement {
   roleDescription: string;
   runtime: string;
   model: string | null;
+  /** Ad-hoc worker AgentDock created for the manager (`allow_generic_worker`). */
+  generic: boolean;
   retired: boolean;
 }
 

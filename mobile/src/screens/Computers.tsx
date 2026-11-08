@@ -15,7 +15,7 @@ export function ComputersScreen() {
     <>
       {!canPinCertificates() && (
         <div className="card small" style={{ borderColor: "var(--warn)" }}>
-          <b>브라우저(PWA) 실행 중</b> — 컴퓨터의 자체 서명 인증서를 QR 지문으로 확인할 수 없어 실제 컴퓨터에는 연결하지 않습니다. 지금은 목업 컴퓨터로 화면만 확인할 수 있습니다. (docs/PLATFORM.md)
+          <b>브라우저(PWA) 실행 중</b> — 브라우저는 컴퓨터의 자체 서명 인증서를 QR 지문으로 확인할 수 없어 실제 컴퓨터에는 연결하지 않습니다. 실제 연결은 AgentDock Android 앱에서 하세요. 여기서는 목업 컴퓨터로 화면만 확인할 수 있습니다. (docs/PLATFORM.md)
         </div>
       )}
       {computers.length > 0 && (
@@ -233,39 +233,61 @@ function defaultDeviceName() {
   return "핸드폰";
 }
 
-// ---------- QR scanning (BarcodeDetector; not available on every browser) ----------
+// ---------- QR scanning: BarcodeDetector where available, otherwise jsQR on camera frames ----------
+// (Android WebView and iOS Safari have no BarcodeDetector.)
 
 interface BarcodeDetectorLike {
   detect(src: HTMLVideoElement): Promise<{ rawValue: string }[]>;
 }
 type BarcodeDetectorCtor = new (o: { formats: string[] }) => BarcodeDetectorLike;
 
+function frameDecoder(v: HTMLVideoElement): () => Promise<string | null> {
+  const Ctor = (globalThis as { BarcodeDetector?: BarcodeDetectorCtor }).BarcodeDetector;
+  if (Ctor) {
+    const det = new Ctor({ formats: ["qr_code"] });
+    return async () => (await det.detect(v).catch(() => []))[0]?.rawValue ?? null;
+  }
+  const canvas = document.createElement("canvas");
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  return async () => {
+    if (!ctx || !v.videoWidth) return null;
+    // Downscale: enough for a QR on screen, keeps each frame cheap.
+    const scale = Math.min(1, 640 / Math.max(v.videoWidth, v.videoHeight));
+    canvas.width = Math.round(v.videoWidth * scale);
+    canvas.height = Math.round(v.videoHeight * scale);
+    ctx.drawImage(v, 0, 0, canvas.width, canvas.height);
+    const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    const { default: jsQR } = await import("jsqr");
+    return jsQR(img.data, img.width, img.height, { inversionAttempts: "dontInvert" })?.data || null;
+  };
+}
+
 function QrScanner({ onResult }: { onResult: (text: string) => void }) {
   const video = useRef<HTMLVideoElement>(null);
   const [err, setErr] = useState<string | null>(null);
-  const Ctor = (globalThis as { BarcodeDetector?: BarcodeDetectorCtor }).BarcodeDetector;
   const cb = useRef(onResult);
   cb.current = onResult;
+  const hasCamera = typeof navigator !== "undefined" && !!navigator.mediaDevices?.getUserMedia;
 
   useEffect(() => {
-    if (!Ctor) return;
+    if (!hasCamera) return;
     if (!window.isSecureContext) {
       setErr("카메라는 HTTPS로 연 앱에서만 사용할 수 있습니다.");
       return;
     }
     let stream: MediaStream | null = null;
     let stop = false;
-    const det = new Ctor({ formats: ["qr_code"] });
     (async () => {
       try {
         stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } });
         if (stop || !video.current) return;
         video.current.srcObject = stream;
         await video.current.play();
+        const decode = frameDecoder(video.current);
         while (!stop) {
-          const codes = await det.detect(video.current).catch(() => []);
-          if (codes[0]?.rawValue) {
-            cb.current(codes[0].rawValue);
+          const text = await decode().catch(() => null);
+          if (text) {
+            cb.current(text);
             return;
           }
           await new Promise((r) => setTimeout(r, 250));
@@ -278,9 +300,9 @@ function QrScanner({ onResult }: { onResult: (text: string) => void }) {
       stop = true;
       stream?.getTracks().forEach((t) => t.stop());
     };
-  }, [Ctor]);
+  }, [hasCamera]);
 
-  if (!Ctor) return <p className="small muted">이 브라우저는 QR 인식을 지원하지 않습니다(예: iOS Safari). QR 내용을 붙여 넣거나 직접 입력하세요.</p>;
+  if (!hasCamera) return <p className="small muted">이 환경에서는 카메라를 쓸 수 없습니다. QR 내용을 붙여 넣거나 직접 입력하세요.</p>;
   return (
     <>
       <video ref={video} className="scan" playsInline muted />

@@ -1,6 +1,7 @@
 // M-03 작업/실행 상세 + 로그, M-05 취소·재시도·관리 AI 중지
 import { useMemo } from "react";
 import { useNav } from "../App";
+import { ENVIRONMENT_NOT_PROVIDED, aiLabel } from "../api/ai";
 import type { Run, Task } from "../api/contract";
 import { ControlButton } from "../components/Control";
 import { LogView } from "../components/LogView";
@@ -177,7 +178,9 @@ function RunDetail({ run }: { run: Run }) {
         {run.statusReason && <div className="small muted">{run.statusReason}</div>}
         <dl className="kv small" style={{ marginTop: 8 }}>
           <dt>에이전트</dt>
-          <dd>{run.agent || placementName(board, run.placementId)} · {run.runtime}</dd>
+          <dd>{run.agent || placementName(board, run.placementId)} · {aiLabel(run.runtime).text}</dd>
+          <dt>실행 환경</dt>
+          <dd className="muted">{ENVIRONMENT_NOT_PROVIDED}</dd>
           <dt>ID</dt>
           <dd className="mono">{run.id}</dd>
           <dt>시작</dt>

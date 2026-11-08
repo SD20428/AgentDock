@@ -2,17 +2,19 @@
 
 핸드폰에서 컴퓨터의 AgentDock에 연결해 프로젝트 진행 상황을 확인하고 작업을 요청하는 독립 클라이언트입니다. Claude나 Codex 개별 앱을 거치지 않고 AgentDock의 프로젝트·관리 AI·작업 트리에 연결합니다.
 
-> **현재 상태 (2026-11-08)**: 모바일 웹/PWA 클라이언트를 컴퓨터의 실제 원격 API v1(`desktop/src-tauri/src/remote/`)에 맞춰 구현했습니다. 하지만 **브라우저(PWA)는 컴퓨터의 자체 서명 인증서를 지문으로 확인할 수 없고 컴퓨터가 CORS에 응답하지 않아, 실제 컴퓨터와는 연결하지 않습니다.** 동작은 같은 와이어 형식을 흉내 낸 목업 컴퓨터로만 확인했습니다. 해결 선택지는 [docs/PLATFORM.md](docs/PLATFORM.md)에 있습니다.
+> **현재 상태 (2026-11-08)**: 실제 컴퓨터 연결 방식은 **Android 앱(Capacitor)과 지문 고정 HTTPS 네이티브 플러그인**으로 정했습니다([docs/PLATFORM.md](docs/PLATFORM.md)). 컴퓨터(desktop)는 바꾸지 않습니다. 플러그인과 Android 프로젝트는 작성했지만 **APK 빌드와 실제 기기 연결은 아직 검증하지 않았습니다**(이 환경에 Android SDK 없음). 브라우저(PWA)는 목업 컴퓨터 전용입니다.
 
 ## 구성
 
 | 경로 | 내용 |
 | --- | --- |
 | [product.md](product.md) | 개발 요구사항 |
-| [docs/PLATFORM.md](docs/PLATFORM.md) | 플랫폼 결정(PWA), **실제 연결 차단 요인과 선택지** |
+| [docs/PLATFORM.md](docs/PLATFORM.md) | 플랫폼 결정(Android 앱 + 지문 고정), 근거, 구조, 빌드 방법 |
 | [docs/API_USAGE.md](docs/API_USAGE.md) | 컴퓨터 원격 API v1 사용 방식, 요청 상태 표시 규칙, 컴퓨터 측에 요청할 사항 |
 | [docs/REMOTE_CONNECTION.md](docs/REMOTE_CONNECTION.md) | 원격 연결 설계 초안 |
-| `src/api/` | 와이어 타입(`wire.ts`), 화면 모델(`contract.ts`), 변환(`map.ts`), HTTP 클라이언트, QR 파싱, 전송 계층(`transport.ts`), **목업 컴퓨터**(`mock.ts`) |
+| `src/api/` | AI 공통 표시(`ai.ts`), 와이어 타입(`wire.ts`), 화면 모델(`contract.ts`), 변환(`map.ts`), HTTP 클라이언트, QR 파싱, 전송 계층(`transport.ts`), **목업 컴퓨터**(`mock.ts`) |
+| `src/native/` | Android 브리지: 지문 고정 `pinnedFetch`, Keystore 저장소 |
+| `android/` | Capacitor Android 프로젝트, 네이티브 플러그인 `PinnedHttpPlugin`·`SecureStorePlugin` |
 | `src/auth/` | 인증 정보 저장(IndexedDB + 추출 불가 WebCrypto 키) |
 | `src/state/` | 연결 수명주기·변경 알림 동기화·멱등 요청·초안(`store.ts`), 스냅샷 반영·트리(`data.ts`) |
 | `src/screens/`, `src/components/` | 화면 |
@@ -25,6 +27,7 @@ npm run dev        # http://localhost:5180 — "목업 컴퓨터로 화면 둘�
 npm test           # 단위 테스트 + 화면 렌더 스모크 테스트
 npm run typecheck
 npm run build      # 정적 파일 → dist/
+npm run android:apk  # Android 디버그 APK (JDK 21 + Android SDK 필요)
 ```
 
 ## 화면과 요구사항 대응 (product.md)
@@ -43,31 +46,32 @@ npm run build      # 정적 파일 → dist/
 
 | 범위 | 결과 |
 | --- | --- |
-| 단위 테스트 (Node, 목업 컴퓨터) | 46/46 통과 — 등록(지문 전달, 주소 대체, 잘못된/만료 코드), 토큰 저장 위치, 조회 전용 기기, 로컬 삭제, 오프라인 차단·복구, 컴퓨터 종료 알림, 기기 취소, 변경 알림 재조회, Supervisor 재시작 재동기화, 이중 탭, 응답 유실, 미수신 요청, 앱 재시작, ID 충돌, `stale_state`, 이미 처리된 질문·승인, 작업 진행 추적, 서버 `unknown`, 초안, 트리·확인 필요 집계, 모든 화면 렌더 |
+| 단위 테스트 (Node, 목업 컴퓨터) | 56/56 통과 — 등록(지문 전달, 주소 대체, 잘못된/만료 코드), 토큰 저장 위치, 조회 전용 기기, 로컬 삭제, 오프라인 차단·복구, 컴퓨터 종료 알림, 기기 취소, 변경 알림 재조회, Supervisor 재시작 재동기화, 이중 탭, 응답 유실, 미수신 요청, 앱 재시작, ID 충돌, `stale_state`, 이미 처리된 질문·승인, 작업 진행 추적, 서버 `unknown`, 초안, 트리·확인 필요 집계, AI 공통 표시, Android 브리지(지문·오류 변환·취소·보안 저장), 모든 화면 렌더 |
 | 타입 검사 | 통과 |
-| 프로덕션 빌드 (`npm run build`) | 이번 작업에서 실행하지 않음 |
+| 프로덕션 빌드 (`npm run build`) | 통과 (Node 22.11 — Vite가 22.12+ 권장 경고) |
 | 실제 브라우저 / 실제 핸드폰 (Android·iOS) | **미검증** |
-| 실제 컴퓨터 연결 (LAN / 외부) | **불가** — PWA의 인증서 고정·CORS 문제 ([docs/PLATFORM.md](docs/PLATFORM.md)) |
+| Android APK 빌드 / Java 컴파일 | **미검증** (SDK 없음) |
+| 실제 컴퓨터 연결 (LAN / 외부) | **미검증**: Android 앱으로 가능하도록 구현. PWA는 구조상 불가 |
 
 ## update_m.md 대비 상태 (2026-11-08)
 
-루트의 `update_m.md`(데스크톱 평가에서 나온 모바일 작업 목록)와 비교한 결과입니다. "구현"은 목업 기준이며 실제 기기 검증은 모두 남아 있습니다.
+[update_m.md](update_m.md)(데스크톱 평가에서 나온 모바일 작업 목록)와 비교한 결과입니다. "구현"은 목업 기준이며 실제 기기 검증은 모두 남아 있습니다.
 
 | 항목 | 상태 |
 | --- | --- |
-| M-01 연결과 인증 | 구현(목업) · 실제 기기 등록·취소·재등록 미검증 · 보안 저장은 PWA 한계 |
+| M-01 연결과 인증 | 구현(목업) · Android 앱의 지문 고정 연결·Keystore 저장 구현(빌드 미검증) · 실제 기기 등록·취소·재등록 미검증 · 기기 스스로 취소는 API 없음 |
 | M-02 진행 상황·트리 | 구현(목업) · 실제 데이터 미검증 |
 | M-03 요청·중복 방지 | 구현(목업) |
 | M-04 중지·재시도·응답 | 구현(목업) · 거부 없음(API) · 동시 조작은 `stale_state`로 처리 |
-| M-05 재연결·수명주기 | 구현(목업) · 네트워크 전환 실기기 미검증 |
+| M-05 재연결·수명주기 | 구현(목업) · 네트워크 전환 실기기 미검증 · 푸시는 범위 밖 |
 | M-06 편의성 | 확인 필요 우선 정렬·현재 컴퓨터 표시 구현 · diff·진단은 API 없음 |
 | M-07 성능·실기기 | 숨김 시 폴링 중단, 로그 1000줄·보드 캐시 8개 상한 · 실기기 검증 없음 |
-| M-08 컴퓨터 폴더·파일 찾기 | 미구현 (원격 API에 탐색 기능 없음) |
-| M-09 실행 환경 자동 선택·AI 공통 표시 | 미구현 (원격 API에 감지 결과 없음) — 작업자 선택은 배치된 작업자 이름·런타임만 표시 |
+| M-08 컴퓨터 폴더·파일 찾기 | **차단** — 원격 API에 탐색 기능도, 경로를 받는 쓰기도 없음. 제안 계약은 [API_USAGE.md](docs/API_USAGE.md) 9번 |
+| M-09 실행 환경·AI 공통 표시 | **부분 구현** — 기본 유형 "AI", 제품명은 보조("AI · Claude Code"), 비어 있으면 "종류 미확인"(임의 제품 대체 없음), 임시 작업자 표시, 작업자가 하나면 자동 선택·여럿일 때만 선택, 재연결 시 스냅샷 재수신. 감지 상태·버전·실행 환경(WSL 배포판)은 API에 없어 "제공되지 않음" 표시 ([API_USAGE.md](docs/API_USAGE.md) 10번) |
 
 ## 남은 일
 
-1. **실제 연결 경로 결정** — 네이티브 셸(권장) / 컴퓨터가 PWA 제공 / 신뢰 인증서 ([docs/PLATFORM.md](docs/PLATFORM.md)).
+1. **Android APK 빌드 확인**: `npm run android:apk` (JDK 21 + Android SDK). 실제 핸드폰에 설치합니다.
 2. 컴퓨터 측 보완 요청 ([docs/API_USAGE.md](docs/API_USAGE.md) "컴퓨터 측에 요청할 사항") — 이 폴더 밖 작업이라 모바일에서 수정하지 않았습니다.
 3. 실제 핸드폰에서 LAN → 사설/외부 네트워크 순서로 통합 검증, 플랫폼별 결과 기록.
-4. 후속: M-08·M-09, 백그라운드 푸시, 여러 컴퓨터 동시 제어.
+4. 후속: M-08(컴퓨터 탐색 API 필요)·M-09 감지 정보 표시, 백그라운드 푸시, 여러 컴퓨터 동시 제어.

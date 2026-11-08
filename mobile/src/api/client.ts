@@ -203,6 +203,7 @@ export function describeError(e: unknown): string {
     pairing_invalid: "등록 코드가 잘못됐거나 만료됐습니다. 컴퓨터에서 새 코드를 만드세요.",
     pairing_expired: "이 QR의 등록 코드는 이미 만료됐습니다. 컴퓨터에서 새 코드를 만드세요.",
     pinning_unavailable: "이 실행 환경은 컴퓨터 인증서 지문을 확인할 수 없어 안전하게 연결할 수 없습니다.",
+    certificate_mismatch: "컴퓨터 인증서가 등록 때의 지문과 다릅니다. 다른 기기이거나 컴퓨터의 인증서가 새로 만들어졌을 수 있어 연결하지 않았습니다. 컴퓨터에서 새 QR을 받아 다시 등록하세요.",
     not_found: "대상을 찾을 수 없습니다. 삭제됐거나 이 기기에 허용되지 않았습니다.",
     stale_state: "그사이 작업의 실행이 바뀌었습니다(컴퓨터 또는 다른 기기에서 조작). 최신 상태를 불러왔으니 다시 확인하세요.",
     already_handled: "이미 처리됐거나 종료된 요청입니다.",

@@ -1,6 +1,7 @@
 // M-02 프로젝트 목록과 현황
 import { useMemo, useState } from "react";
 import { useNav } from "../App";
+import { aiLabel } from "../api/ai";
 import { Empty, relTime } from "../components/ui";
 import { useAppState } from "../state/useStore";
 
@@ -57,7 +58,7 @@ export function ProjectsScreen() {
           </div>
           {p.description && <div className="small muted ellipsis">{p.description}</div>}
           <div className="row wrap small" style={{ marginTop: 6 }}>
-            <span className="chip">{p.manager ? `${p.manager.name} · ${p.manager.runtime}${p.manager.busy ? " · 작업 중" : ""}${p.manager.hold ? " · 보류" : ""}` : "관리 AI 없음"}</span>
+            <span className="chip">{p.manager ? `${p.manager.name} · ${aiLabel(p.manager.runtime).text}${p.manager.busy ? " · 작업 중" : ""}${p.manager.hold ? " · 보류" : ""}` : "관리 AI 없음"}</span>
             <span className="chip info">실행 {p.counts.running}</span>
             <span className={`chip ${p.counts.failed ? "bad" : ""}`}>실패 {p.counts.failed}</span>
             <span className="chip">작업 {p.counts.total}</span>

@@ -248,7 +248,7 @@ export class AppStore {
         if (!hello.api_versions.includes(1)) throw new ApiError("unsupported_version", `컴퓨터 API ${hello.api_versions.join(", ")}`, null);
       } catch (e) {
         lastErr = e;
-        if (e instanceof ApiError && !e.outcomeUnknown) throw e; // reachable but refused → don't try other hosts
+        if (e instanceof ApiError && !e.outcomeUnknown && e.code !== "certificate_mismatch") throw e; // reachable but refused → don't try other hosts
         continue;
       }
       const res = await client.pair(target.code, deviceName, this.d.platform);
@@ -448,6 +448,7 @@ export class AppStore {
       device_revoked: "revoked",
       unsupported_version: "unsupported",
       pinning_unavailable: "insecure",
+      certificate_mismatch: "insecure",
     };
     const st = map[e.code];
     if (!st) return false;

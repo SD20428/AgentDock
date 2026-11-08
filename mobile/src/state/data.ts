@@ -2,6 +2,7 @@
 // project changed, so the model is rebuilt from snapshots (status + per-project boards).
 // Pure functions, unit-tested.
 
+import { aiLabel } from "../api/ai";
 import type { AttentionItem, Board, Placement, ProjectSummary, ProjectsSnapshot, Run, Task } from "../api/contract";
 import { deriveAttention } from "../api/map";
 
@@ -99,7 +100,7 @@ export function buildTree(project: ProjectSummary, board: BoardState): TreeNode 
   return {
     kind: "manager",
     id: `manager:${project.id}`,
-    label: project.manager ? `${project.manager.name} (${project.manager.runtime})` : "관리 AI 없음",
+    label: project.manager ? `${project.manager.name} (${aiLabel(project.manager.runtime).text})` : "관리 AI 없음",
     status: project.manager?.busy ? "running" : "idle",
     children: [
       ...runs.filter((r) => r.kind === "manager_turn").map(runNode),
