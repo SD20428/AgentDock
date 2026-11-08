@@ -1,7 +1,8 @@
 # Contributing to AgentDock
 
-한국어와 영어 이슈·PR을 모두 환영합니다. 현재 라이선스 결정 전이므로 외부 코드 기여의
-병합은 라이선스 및 기여 조건 확정 뒤 진행합니다. [공개 준비 현황](docs/OPEN_SOURCE_READINESS.md)을 확인하세요.
+한국어와 영어 이슈·PR을 환영합니다. 개인 프로젝트이므로 응답·수정·병합 일정은 보장하지 않습니다.
+기여하는 코드는 프로젝트의 [MIT 라이선스](LICENSE)로 제공하며, 제공할 권한이 있는 코드만 제출하세요.
+외부 코드·에셋의 기존 라이선스와 고지는 유지합니다. 별도 기여자 계약(CLA)은 요구하지 않습니다.
 
 ## 작업 흐름
 
@@ -45,7 +46,7 @@ npm run build
 
 Android 코드를 변경했다면 `npm run android:apk`와 실제 기기 페어링·취소·인증서 불일치 검증도 필요합니다.
 루트에서는 `python3 scripts/check-publication.py`로 기본 공개 파일 검사를 실행할 수 있습니다.
-전체 Git 이력 검사는 [공개 체크리스트](docs/OPEN_SOURCE_READINESS.md)를 따릅니다.
+유지관리용 검사 기록은 [공개 준비 현황](docs/OPEN_SOURCE_READINESS.md)에 있습니다.
 
 ## 리뷰 기준
 

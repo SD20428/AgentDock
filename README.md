@@ -3,8 +3,7 @@
 터미널 작업과 AI 에이전트의 진행 상황을 한곳에서 확인하는 데스크톱 앱입니다.
 프로젝트별 관리 AI, 작업 트리, Git worktree, 승인 흐름과 실행 기록을 제공합니다.
 
-**개발 중 / 공개 준비 단계입니다.** 구현 여부와 실제 환경 검증 여부는 다릅니다.
-안정판 설치 파일이나 전체 플랫폼 지원을 보장하지 않습니다.
+**개발 중인 개인 프로젝트입니다.** 지원 환경과 알려진 제한 사항을 확인하고 사용하세요.
 
 | 구성 | 기술 | 상태 |
 | --- | --- | --- |
@@ -37,17 +36,20 @@ AI 기능은 사용자가 별도로 설치·인증한 Claude Code 또는 Codex C
 해당 서비스의 계정·요금·사용 제한이 적용되며, AgentDock에 AI 이용권이 포함되지 않습니다.
 실행한 셸과 에이전트는 사용자의 권한으로 동작하므로 테스트 프로젝트부터 시작하세요.
 
-## 개발과 참여
+## 사용법과 개발
 
+- [사용법](desktop/docs/usage.md) · [데스크톱 개발](desktop/README.md) · [모바일 개발](mobile/README.md)
 - [기여 안내와 테스트 명령](CONTRIBUTING.md)
-- [사용법](desktop/docs/usage.md) · [아키텍처](desktop/docs/ARCHITECTURE.md)
-- [보안 신고 정책](SECURITY.md) · [보안 설계와 데이터 처리](desktop/docs/SECURITY.md)
-- [행동 규칙](CODE_OF_CONDUCT.md)
-- [공개 준비 현황](docs/OPEN_SOURCE_READINESS.md) · [라이선스 결정](docs/LICENSING.md)
-- [릴리스 검증 기준](desktop/docs/RELEASE_CHECKLIST.md)
+- [보안 및 데이터 처리](desktop/docs/SECURITY.md) · [보안 안내](SECURITY.md)
+
+## 운영 방침
+
+개인적으로 개발하고 사용하는 프로젝트입니다. 필요한 분은 MIT 라이선스 조건에 따라
+자유롭게 사용·수정·배포할 수 있습니다. 버그와 개선 제안은
+[GitHub Issues](https://github.com/SD20428/AgentManageDock/issues)에 남길 수 있고 PR도 환영합니다.
+응답·수정·병합이나 지속적인 유지보수는 보장하지 않습니다. 별도 고객지원 채널은 운영하지 않습니다.
 
 ## 라이선스
 
-프로젝트 라이선스는 아직 결정되지 않았습니다. 공개 전 루트 `LICENSE`와 패키지
-메타데이터를 함께 확정해야 합니다. 이 저장소의 준비 문서는 라이선스 허여를 대신하지 않습니다.
-외부 구성 요소는 각자의 라이선스를 따릅니다. [외부 구성 요소 검토](THIRD_PARTY_NOTICES.md)를 참고하세요.
+[MIT](LICENSE). Copyright (c) 2026 SD20428 and contributors.
+외부 구성 요소는 각자의 라이선스를 따릅니다. [외부 구성 요소 안내](THIRD_PARTY_NOTICES.md)를 참고하세요.

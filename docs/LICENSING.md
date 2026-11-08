@@ -1,24 +1,16 @@
 # 라이선스 결정 기록
 
-상태: **소유자 결정 대기**. 이 문서는 라이선스가 아닙니다.
+2026-11-08: 소유자의 지시에 따라 **MIT**를 적용했습니다.
+자유로운 사용·수정·재배포·상업적 활용을 허용하는 개인 프로젝트로 운영합니다.
+라이선스 원문은 루트 [LICENSE](../LICENSE)에 있습니다.
 
-| 방향 | 후보 | 확인할 점 |
-| --- | --- | --- |
-| 상용·비공개 파생 제품 허용, 간단한 조건 | MIT | 저작권·허가문 고지 유지 |
-| 상용 활용 허용, 명시적 특허 조항 | Apache-2.0 | 라이선스, 변경 표시 및 적용되는 NOTICE 고지 조건 |
-| 배포하는 파생 저작물의 소스 공개 유지 | GPL-3.0 | 배포 방식과 의존성의 호환성 검토 |
+- 저작권 표기: `Copyright (c) 2026 SD20428 and contributors`.
+  저장소 소유자와 Git 작성자 설정의 공개 계정명을 사용했습니다.
+- desktop/mobile의 package.json 및 lockfile 루트 메타데이터, Cargo.toml에 `MIT`를 명시했습니다.
+- 외부 기여도 MIT로 받으며 별도 CLA는 요구하지 않습니다.
+- 외부 코드·의존성·에셋의 기존 라이선스와 고지는 그대로 적용됩니다.
+  검토 목록은 [THIRD_PARTY_NOTICES](../THIRD_PARTY_NOTICES.md)에 있습니다.
+- npm의 `private: true`는 우발적인 npm 배포 방지 설정으로 유지합니다.
 
-원문: [MIT](https://choosealicense.com/licenses/mit/),
-[Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0),
-[GPL-3.0](https://www.gnu.org/licenses/gpl-3.0.html).
-
-확정 절차:
-
-1. 권리자가 누구인지, 업무·계약으로 작성한 코드의 공개 권한이 있는지 확인합니다.
-2. 의존성·복사한 코드·에셋의 조건과 선택한 라이선스의 호환성을 검토합니다.
-3. 권리자 이름과 연도를 확인하여 루트 `LICENSE`에 정확한 원문을 추가합니다.
-4. 두 `package.json` 및 lockfile 루트 메타데이터, Cargo.toml의 `license`를 일치시킵니다.
-5. README의 결정 대기 문구와 이 문서를 갱신합니다.
-6. 외부 기여의 라이선스 조건을 CONTRIBUTING에 명시합니다. 별도 CLA 도입 여부는 필요에 따라 결정합니다.
-
-npm의 `private: true`는 우발적인 npm 배포를 막는 설정이므로 소스 공개를 위해 제거할 필요가 없습니다.
+공개 운영은 GitHub Issues와 PR을 중심으로 하며 응답·수정·병합·지속적인 유지보수를 보장하지 않습니다.
+별도 고객지원·보안 이메일·신고 담당자를 두는 것은 공개 조건이 아닙니다.
