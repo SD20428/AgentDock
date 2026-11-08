@@ -2,7 +2,7 @@
 
 핸드폰에서 컴퓨터의 AgentDock에 연결해 프로젝트 진행 상황을 확인하고 작업을 요청하는 독립 클라이언트입니다. Claude나 Codex 개별 앱을 거치지 않고 AgentDock의 프로젝트·관리 AI·작업 트리에 연결합니다.
 
-> **현재 상태 (2026-11-08)**: 실제 컴퓨터 연결 방식은 **Android 앱(Capacitor)과 지문 고정 HTTPS 네이티브 플러그인**으로 정했습니다([docs/PLATFORM.md](docs/PLATFORM.md)). 컴퓨터(desktop)는 바꾸지 않습니다. 플러그인과 Android 프로젝트는 작성했지만 **APK 빌드와 실제 기기 연결은 아직 검증하지 않았습니다**(이 환경에 Android SDK 없음). 브라우저(PWA)는 목업 컴퓨터 전용입니다.
+> **현재 상태 (2026-11-08)**: Android(Capacitor) 셸과 인증서 지문 고정 HTTPS·Keystore 저장을 구현했습니다. APK 빌드와 실제 기기 연결은 미검증입니다. 브라우저/PWA는 목업 전용이며 실제 컴퓨터에 연결하지 않습니다. 최신 구조와 빌드 방법은 [플랫폼 문서](docs/PLATFORM.md)를 확인하세요.
 
 ## 구성
 
@@ -22,7 +22,7 @@
 ## 명령 (이 폴더에서)
 
 ```sh
-npm install
+npm ci
 npm run dev        # http://localhost:5180 — "목업 컴퓨터로 화면 둘러보기"로 확인
 npm test           # 단위 테스트 + 화면 렌더 스모크 테스트
 npm run typecheck
