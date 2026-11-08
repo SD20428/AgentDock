@@ -5,3 +5,38 @@ desktop/src-tauri/gen/
 *.log
 .DS_Store
 scratch/
+
+# Local credentials and agent configuration
+.env
+.env.*
+!.env.example
+!.env.sample
+.aws/
+.codex/
+.agents/
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+
+# Runtime data and local reports
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+supervisor.json
+coverage/
+.gitleaks-report.json
+
+# Android local configuration and outputs
+local.properties
+.gradle/
+*.apk
+*.aab
+
+# Python tooling cache
+__pycache__/
+*.py[cod]
