@@ -394,10 +394,12 @@ mod tests {
         );
         assert!(w.register("x", "Z:\\nope\\nope", "windows", None).is_err());
         assert!(w.register("x", "relative/linux", "wsl", None).is_err());
-        assert!(w
-            .register("lin", "/home/me/p", "wsl", Some("Ubuntu".into()))
-            .is_ok());
-        assert_eq!(w.list(false).unwrap().len(), 2);
+        // On Windows the folder is checked inside the distro (D-08), so a
+        // made-up path / missing distro is refused; elsewhere only the shape is.
+        let lin = w.register("lin", "/home/me/p", "wsl", Some("Ubuntu".into()));
+        assert_eq!(lin.is_ok(), !cfg!(windows), "{lin:?}");
+        let expected = if cfg!(windows) { 1 } else { 2 };
+        assert_eq!(w.list(false).unwrap().len(), expected);
         assert!(w.unregister(&p.id).unwrap());
         assert!(
             Path::new(dir).is_dir(),

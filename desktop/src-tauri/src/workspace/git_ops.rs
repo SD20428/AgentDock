@@ -1014,7 +1014,12 @@ mod tests {
             "https://github.com/o/r.git",
             "ssh://git@github.com/o/r.git",
             "git@github.com:o/r.git",
-            "/tmp/remote.git",
+            // Git runs on the host: a local path must be absolute there.
+            if cfg!(windows) {
+                r"C:\tmp\remote.git"
+            } else {
+                "/tmp/remote.git"
+            },
             "file:///tmp/remote.git",
         ] {
             assert!(validate_remote_url(ok).is_ok(), "{ok}");
@@ -1109,7 +1114,14 @@ mod tests {
         let v = wait_job(&job);
         assert_eq!(v.status, "completed", "{:?}", v.error);
         assert_eq!(v.project_id.as_deref(), Some("pid"));
-        assert_eq!(std::fs::read_to_string(b.join("f.txt")).unwrap(), "1\n");
+        // The clone follows the user's git config (core.autocrlf=true on
+        // Windows checks out CRLF), so compare content, not line endings.
+        assert_eq!(
+            std::fs::read_to_string(b.join("f.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "1\n"
+        );
         assert!(start_clone(&bare.to_string_lossy(), &b, Box::new(|| Ok(String::new()))).is_err());
         let bad = start_clone(
             &base.join("missing.git").to_string_lossy(),
