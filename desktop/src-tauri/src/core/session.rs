@@ -857,7 +857,9 @@ impl SessionManager {
                 };
                 let status = if meta.live { "connected" } else { "ended" };
                 let same = meta.ai.as_ref().is_some_and(|a| {
-                    a.runtime.as_deref() == Some(agent.as_str()) && a.status == status && a.evidence == evidence
+                    a.runtime.as_deref() == Some(agent.as_str())
+                        && a.status == status
+                        && a.evidence == evidence
                 });
                 if !same {
                     let env = meta.ai.as_ref().and_then(|a| a.environment.clone());
@@ -908,20 +910,25 @@ impl SessionManager {
                         updated_at: now_rfc3339(),
                     }),
                     None => match prev.as_ref() {
-                        Some(a) if a.evidence == "process" && a.status == "connected" => Some(AiIdentity {
-                            status: "ended".into(),
-                            detail: format!("{} 종료됨", a.detail),
-                            updated_at: now_rfc3339(),
-                            ..a.clone()
-                        }),
+                        Some(a) if a.evidence == "process" && a.status == "connected" => {
+                            Some(AiIdentity {
+                                status: "ended".into(),
+                                detail: format!("{} 종료됨", a.detail),
+                                updated_at: now_rfc3339(),
+                                ..a.clone()
+                            })
+                        }
                         Some(a) if a.status == "ended" => Some(a.clone()),
                         _ if m.category == "ai" => {
                             let started = prev
                                 .as_ref()
                                 .filter(|a| a.status == "detecting")
-                                .and_then(|a| chrono::DateTime::parse_from_rfc3339(&a.updated_at).ok());
+                                .and_then(|a| {
+                                    chrono::DateTime::parse_from_rfc3339(&a.updated_at).ok()
+                                });
                             let old = started.is_some_and(|t| {
-                                (chrono::Local::now().fixed_offset() - t).num_seconds() > AI_DETECT_SECS
+                                (chrono::Local::now().fixed_offset() - t).num_seconds()
+                                    > AI_DETECT_SECS
                             });
                             match prev.as_ref() {
                                 Some(a) if a.status == "unknown" => Some(a.clone()),
@@ -952,7 +959,14 @@ impl SessionManager {
                 };
                 // Compare without the timestamp.
                 let key = |a: &Option<AiIdentity>| {
-                    a.as_ref().map(|x| (x.status.clone(), x.runtime.clone(), x.pid, x.environment.clone()))
+                    a.as_ref().map(|x| {
+                        (
+                            x.status.clone(),
+                            x.runtime.clone(),
+                            x.pid,
+                            x.environment.clone(),
+                        )
+                    })
                 };
                 if key(&next) != key(&prev) {
                     if next.as_ref().is_some_and(|a| a.status == "connected")
@@ -975,10 +989,17 @@ impl SessionManager {
 
     /// User correction (`runtime`: claude_code | codex | None = not an AI /
     /// unknown) or `retry`: forget the identity and detect again.
-    pub fn set_ai_identity(&self, id: &str, runtime: Option<&str>, retry: bool) -> Result<SessionSnapshot, SessionError> {
+    pub fn set_ai_identity(
+        &self,
+        id: &str,
+        runtime: Option<&str>,
+        retry: bool,
+    ) -> Result<SessionSnapshot, SessionError> {
         if let Some(r) = runtime {
             if !matches!(r, "claude_code" | "codex") {
-                return Err(SessionError::InvalidRequest(format!("unknown runtime '{r}'")));
+                return Err(SessionError::InvalidRequest(format!(
+                    "unknown runtime '{r}'"
+                )));
             }
         }
         let set = |m: &mut SessionSnapshot| {
@@ -986,7 +1007,12 @@ impl SessionManager {
                 None
             } else {
                 Some(AiIdentity {
-                    status: if runtime.is_some() { "connected" } else { "unknown" }.into(),
+                    status: if runtime.is_some() {
+                        "connected"
+                    } else {
+                        "unknown"
+                    }
+                    .into(),
                     runtime: runtime.map(str::to_string),
                     evidence: "manual".into(),
                     detail: "사용자가 지정".into(),
@@ -1000,7 +1026,9 @@ impl SessionManager {
         if let Ok(e) = self.get(id) {
             set(&mut e.meta.lock().unwrap());
             self.publish_snapshot(id, &e, true);
-            return self.snapshot(id).ok_or_else(|| SessionError::NotFound(id.into()));
+            return self
+                .snapshot(id)
+                .ok_or_else(|| SessionError::NotFound(id.into()));
         }
         let mut stored = self
             .inner
@@ -1013,7 +1041,9 @@ impl SessionManager {
             .storage
             .upsert_session(&stored)
             .map_err(|e| SessionError::Io(e.to_string()))?;
-        self.inner.bus.publish(BusMessage::SessionUpdated(stored.clone()));
+        self.inner
+            .bus
+            .publish(BusMessage::SessionUpdated(stored.clone()));
         Ok(stored)
     }
 

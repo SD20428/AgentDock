@@ -54,12 +54,22 @@ impl Feed {
         format!("{}.{}", self.epoch, self.inner.lock().unwrap().1)
     }
 
-    pub fn push(&self, kind: &str, project_id: Option<String>, id: Option<String>, state: Option<String>) {
+    pub fn push(
+        &self,
+        kind: &str,
+        project_id: Option<String>,
+        id: Option<String>,
+        state: Option<String>,
+    ) {
         {
             let mut g = self.inner.lock().unwrap();
             // Coalesce an identical notice right after itself.
             if let Some(last) = g.0.back() {
-                if last.kind == kind && last.project_id == project_id && last.id == id && last.state == state {
+                if last.kind == kind
+                    && last.project_id == project_id
+                    && last.id == id
+                    && last.state == state
+                {
                     return;
                 }
             }
@@ -115,7 +125,11 @@ impl Feed {
                         .and_then(|p| p.as_str())
                         .filter(|p| !p.is_empty())
                         .map(str::to_string);
-                    let kind = if v.get("support").is_some() { "support" } else { "project" };
+                    let kind = if v.get("support").is_some() {
+                        "support"
+                    } else {
+                        "project"
+                    };
                     self.push(kind, pid, None, None);
                 }
                 Ok(BusMessage::SessionUpdated(s)) => {
@@ -154,7 +168,12 @@ mod tests {
         let c0 = f.cursor();
         f.push("project", Some("p".into()), None, None);
         f.push("project", Some("p".into()), None, None); // coalesced
-        f.push("session", Some("p".into()), Some("s".into()), Some("running".into()));
+        f.push(
+            "session",
+            Some("p".into()),
+            Some("s".into()),
+            Some("running".into()),
+        );
         match f.since(Some(&c0)) {
             Since::Items(v, c) => {
                 assert_eq!(v.len(), 2);
@@ -168,7 +187,10 @@ mod tests {
         for i in 0..(KEEP + 10) {
             f.push("project", Some(format!("p{i}")), None, None);
         }
-        assert!(matches!(f.since(Some(&c0)), Since::Resync(_)), "window passed");
+        assert!(
+            matches!(f.since(Some(&c0)), Since::Resync(_)),
+            "window passed"
+        );
         let c1 = f.cursor();
         f.push("resync", None, None, None);
         assert!(matches!(f.since(Some(&c1)), Since::Resync(_)), "lagged bus");

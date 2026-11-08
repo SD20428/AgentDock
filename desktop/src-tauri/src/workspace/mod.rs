@@ -38,13 +38,23 @@ pub fn parse_wsl_unc(p: &str) -> Option<(String, String)> {
         return None;
     };
     let (distro, path) = match rest.split_once('\\') {
-        Some((d, p)) => (d, format!("/{}", p.replace('\\', "/").trim_end_matches('/'))),
+        Some((d, p)) => (
+            d,
+            format!("/{}", p.replace('\\', "/").trim_end_matches('/')),
+        ),
         None => (rest, "/".to_string()),
     };
     if distro.is_empty() {
         return None;
     }
-    Some((distro.to_string(), if path == "/" || path.is_empty() { "/".into() } else { path }))
+    Some((
+        distro.to_string(),
+        if path == "/" || path.is_empty() {
+            "/".into()
+        } else {
+            path
+        },
+    ))
 }
 
 /// Where a project lives: a WSL share path becomes `wsl` + its distro + the
@@ -406,12 +416,22 @@ mod location_tests {
             parse_wsl_unc(r"\\wsl.localhost\Ubuntu-22.04\home\Me\app"),
             Some(("Ubuntu-22.04".into(), "/home/Me/app".into()))
         );
-        assert_eq!(parse_wsl_unc(r"\\wsl$\Debian"), Some(("Debian".into(), "/".into())));
-        assert_eq!(parse_wsl_unc("//wsl.localhost/Ubuntu/srv/x/"), Some(("Ubuntu".into(), "/srv/x".into())));
+        assert_eq!(
+            parse_wsl_unc(r"\\wsl$\Debian"),
+            Some(("Debian".into(), "/".into()))
+        );
+        assert_eq!(
+            parse_wsl_unc("//wsl.localhost/Ubuntu/srv/x/"),
+            Some(("Ubuntu".into(), "/srv/x".into()))
+        );
         assert_eq!(parse_wsl_unc(r"C:\work"), None);
         assert_eq!(parse_wsl_unc("/home/me"), None);
-        let (p, e, d) = normalize_location(r"\\wsl.localhost\Ubuntu\home\me", "windows", None).unwrap();
-        assert_eq!((p.as_str(), e.as_str(), d.as_deref()), ("/home/me", "wsl", Some("Ubuntu")));
+        let (p, e, d) =
+            normalize_location(r"\\wsl.localhost\Ubuntu\home\me", "windows", None).unwrap();
+        assert_eq!(
+            (p.as_str(), e.as_str(), d.as_deref()),
+            ("/home/me", "wsl", Some("Ubuntu"))
+        );
         let (p, e, _) = normalize_location(r"C:\work", "windows", None).unwrap();
         assert_eq!((p.as_str(), e.as_str()), (r"C:\work", "windows"));
     }

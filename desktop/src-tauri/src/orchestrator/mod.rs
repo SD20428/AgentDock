@@ -559,7 +559,9 @@ impl Orchestrator {
         let _g = self.lock.lock().unwrap();
         let mut n = 0;
         for r in self.list::<Run>("runs", Some(id))? {
-            if run_status::is_active(&r.status) && self.stop_run_locked(&r.id, "프로젝트 등록 해제")? {
+            if run_status::is_active(&r.status)
+                && self.stop_run_locked(&r.id, "프로젝트 등록 해제")?
+            {
                 n += 1;
             }
         }
@@ -1450,7 +1452,11 @@ impl Orchestrator {
             }
         }
         for list in by_task.values_mut() {
-            list.sort_by(|a, z| z.attempt.cmp(&a.attempt).then(z.created_at.cmp(&a.created_at)));
+            list.sort_by(|a, z| {
+                z.attempt
+                    .cmp(&a.attempt)
+                    .then(z.created_at.cmp(&a.created_at))
+            });
             keep.extend(list.iter().take(PER_TASK).map(|r| r.id.clone()));
         }
         turns.sort_by(|a, z| z.created_at.cmp(&a.created_at));
@@ -1812,7 +1818,11 @@ impl Orchestrator {
         let root = wt.clone().unwrap_or_else(|| project.path.clone());
         let cwd = match &placement.work_path {
             // A WSL path is a Linux path even when this is Windows.
-            Some(w) if wsl.is_some() => format!("{}/{}", root.trim_end_matches('/'), w.trim_start_matches('/')),
+            Some(w) if wsl.is_some() => format!(
+                "{}/{}",
+                root.trim_end_matches('/'),
+                w.trim_start_matches('/')
+            ),
             Some(w) => Path::new(&root).join(w).display().to_string(),
             None => root.clone(),
         };
@@ -2234,8 +2244,12 @@ impl Orchestrator {
                         }
                         let cost = p.get("total_cost_usd").and_then(Value::as_f64);
                         let u = p.get("usage");
-                        let tin = u.and_then(|u| u.get("input_tokens")).and_then(Value::as_u64);
-                        let tout = u.and_then(|u| u.get("output_tokens")).and_then(Value::as_u64);
+                        let tin = u
+                            .and_then(|u| u.get("input_tokens"))
+                            .and_then(Value::as_u64);
+                        let tout = u
+                            .and_then(|u| u.get("output_tokens"))
+                            .and_then(Value::as_u64);
                         if cost.is_some() || tin.is_some() || tout.is_some() {
                             c.usage = Some(RunUsage {
                                 input_tokens: tin,
@@ -2261,7 +2275,10 @@ impl Orchestrator {
                         if let Some(u) = p.get("usage").filter(|u| u.is_object()) {
                             let x = c.usage.get_or_insert_with(RunUsage::default);
                             let add = |a: Option<u64>, k: &str| {
-                                u.get(k).and_then(Value::as_u64).map(|v| a.unwrap_or(0) + v).or(a)
+                                u.get(k)
+                                    .and_then(Value::as_u64)
+                                    .map(|v| a.unwrap_or(0) + v)
+                                    .or(a)
                             };
                             x.input_tokens = add(x.input_tokens, "input_tokens");
                             x.output_tokens = add(x.output_tokens, "output_tokens");
@@ -2321,7 +2338,10 @@ impl Orchestrator {
         let state = s.as_ref().map(|s| s.state);
         r.exit_code = collected.exit_code;
         if r.stop_requested_at.is_some()
-            && !matches!(state, Some(SessionState::Stopped) | None | Some(SessionState::Disconnected))
+            && !matches!(
+                state,
+                Some(SessionState::Stopped) | None | Some(SessionState::Disconnected)
+            )
         {
             // The process exit was observed before the session recorded the
             // stop (see `stop_requested_at`): diagnostic trace, then cancelled.
@@ -2336,7 +2356,9 @@ impl Orchestrator {
             );
         }
         r.status = match state {
-            Some(_) if r.stop_requested_at.is_some() && state != Some(SessionState::Disconnected) => {
+            Some(_)
+                if r.stop_requested_at.is_some() && state != Some(SessionState::Disconnected) =>
+            {
                 r.status_reason = format!(
                     "중지됨 ({})",
                     r.stop_reason.as_deref().unwrap_or("사용자 요청")

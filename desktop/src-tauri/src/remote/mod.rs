@@ -273,7 +273,15 @@ impl Remote {
                 &serde_json::to_string(&cfg).map_err(|e| e.to_string())?,
             )
             .map_err(|e| e.to_string())?;
-        self.audit(None, None, "config", if cfg.enabled { "on" } else { "off" }, None, "ok", &format!("{}:{}", cfg.bind_host, cfg.port));
+        self.audit(
+            None,
+            None,
+            "config",
+            if cfg.enabled { "on" } else { "off" },
+            None,
+            "ok",
+            &format!("{}:{}", cfg.bind_host, cfg.port),
+        );
         // Address / port change: restart the listener.
         self.announce_offline(if cfg.enabled { "restart" } else { "remote_off" });
         self.stop_server();
@@ -295,8 +303,7 @@ impl Remote {
         if !self.is_running() {
             return;
         }
-        self.feed
-            .push("offline", None, None, Some(why.to_string()));
+        self.feed.push("offline", None, None, Some(why.to_string()));
         std::thread::sleep(Duration::from_millis(300));
     }
 
@@ -336,7 +343,9 @@ impl Remote {
             let tls_cfg = tls::server_config(&id)?;
             *self.fingerprint.lock().unwrap() = Some(id.fingerprint.clone());
             let std_listener = std::net::TcpListener::bind((cfg.bind_host.as_str(), cfg.port))
-                .map_err(|e| format!("{}:{}에서 수신할 수 없습니다: {e}", cfg.bind_host, cfg.port))?;
+                .map_err(|e| {
+                    format!("{}:{}에서 수신할 수 없습니다: {e}", cfg.bind_host, cfg.port)
+                })?;
             std_listener
                 .set_nonblocking(true)
                 .map_err(|e| e.to_string())?;
@@ -568,7 +577,15 @@ impl Remote {
             },
         );
         drop(pairings);
-        self.audit(None, None, "pair_start", &code[..4], None, "ok", &format!("{permission}/{project_scope}"));
+        self.audit(
+            None,
+            None,
+            "pair_start",
+            &code[..4],
+            None,
+            "ok",
+            &format!("{permission}/{project_scope}"),
+        );
         Ok(PairingView {
             code,
             expires_at,
@@ -584,7 +601,11 @@ impl Remote {
     }
 
     pub fn pair_cancel(&self, code: &str) -> bool {
-        self.pairings.lock().unwrap().remove(&norm_code(code)).is_some()
+        self.pairings
+            .lock()
+            .unwrap()
+            .remove(&norm_code(code))
+            .is_some()
     }
 
     pub fn revoke(&self, id: &str) -> Result<Device, String> {
@@ -622,7 +643,15 @@ impl Remote {
         d.project_scope = project_scope.into();
         d.project_ids = project_ids;
         self.save("remote_devices", &d.id.clone(), &d.id.clone(), &d);
-        self.audit(Some(&d), None, "device_update", &d.name, None, "ok", &format!("{permission}/{project_scope}"));
+        self.audit(
+            Some(&d),
+            None,
+            "device_update",
+            &d.name,
+            None,
+            "ok",
+            &format!("{permission}/{project_scope}"),
+        );
         d.token_hash.clear();
         Ok(d)
     }
@@ -637,7 +666,10 @@ impl Remote {
         }
         let now = Instant::now();
         let cap = per_minute as f64;
-        let e = b.entry(key.to_string()).or_insert(Bucket { tokens: cap, at: now });
+        let e = b.entry(key.to_string()).or_insert(Bucket {
+            tokens: cap,
+            at: now,
+        });
         let refill = now.duration_since(e.at).as_secs_f64() * cap / 60.0;
         e.tokens = (e.tokens + refill).min(cap);
         e.at = now;
@@ -659,19 +691,35 @@ impl Remote {
             .split_once('.')
             .ok_or_else(|| err(401, "unauthorized", "인증 정보 형식이 올바르지 않습니다"))?;
         if id.len() > 64 || secret.len() > 128 {
-            return Err(err(401, "unauthorized", "인증 정보 형식이 올바르지 않습니다"));
+            return Err(err(
+                401,
+                "unauthorized",
+                "인증 정보 형식이 올바르지 않습니다",
+            ));
         }
         let Some(mut d) = self.load::<Device>("remote_devices", id) else {
             return Err(err(401, "unauthorized", "등록되지 않은 기기입니다"));
         };
         if !ct_eq(&d.token_hash, &tls::sha256_hex(secret.as_bytes())) {
             if self.take(&format!("authfail:{ip}"), 10) {
-                self.audit(Some(&d), Some(ip), "auth_failed", id, None, "rejected", "잘못된 기기 비밀값");
+                self.audit(
+                    Some(&d),
+                    Some(ip),
+                    "auth_failed",
+                    id,
+                    None,
+                    "rejected",
+                    "잘못된 기기 비밀값",
+                );
             }
             return Err(err(401, "unauthorized", "기기 인증에 실패했습니다"));
         }
         if d.revoked_at.is_some() {
-            return Err(err(401, "device_revoked", "이 기기의 연결 권한이 취소되었습니다 — 컴퓨터에서 다시 등록하세요"));
+            return Err(err(
+                401,
+                "device_revoked",
+                "이 기기의 연결 권한이 취소되었습니다 — 컴퓨터에서 다시 등록하세요",
+            ));
         }
         let stale = d
             .last_seen_at
@@ -699,7 +747,11 @@ impl Remote {
         if self.take(&k, n) {
             Ok(())
         } else {
-            Err(err(429, "rate_limited", "요청이 너무 많습니다 — 잠시 후 다시 시도하세요"))
+            Err(err(
+                429,
+                "rate_limited",
+                "요청이 너무 많습니다 — 잠시 후 다시 시도하세요",
+            ))
         }
     }
 
@@ -710,7 +762,10 @@ impl Remote {
             return err(429, "rate_limited", "등록 시도가 너무 많습니다");
         }
         let code = norm_code(&s(body, "code").unwrap_or_default());
-        let name = clip(&s(body, "device_name").unwrap_or_else(|| "핸드폰".into()), 60);
+        let name = clip(
+            &s(body, "device_name").unwrap_or_else(|| "핸드폰".into()),
+            60,
+        );
         let platform = clip(&s(body, "platform").unwrap_or_default(), 30);
         let mut pairings = self.pairings.lock().unwrap();
         let now = Instant::now();
@@ -728,8 +783,20 @@ impl Remote {
                 pairings.remove(&k);
             }
             drop(pairings);
-            self.audit(None, Some(ip), "pair_failed", "", None, "rejected", "잘못되었거나 만료된 코드");
-            return err(403, "pairing_invalid", "등록 코드가 잘못되었거나 만료되었습니다 — 컴퓨터에서 새 코드를 만드세요");
+            self.audit(
+                None,
+                Some(ip),
+                "pair_failed",
+                "",
+                None,
+                "rejected",
+                "잘못되었거나 만료된 코드",
+            );
+            return err(
+                403,
+                "pairing_invalid",
+                "등록 코드가 잘못되었거나 만료되었습니다 — 컴퓨터에서 새 코드를 만드세요",
+            );
         };
         drop(pairings);
         let secret = random_hex(2);
@@ -747,7 +814,15 @@ impl Remote {
             revoked_at: None,
         };
         self.save("remote_devices", &d.id.clone(), &d.id.clone(), &d);
-        self.audit(Some(&d), Some(ip), "pair", &d.name, None, "ok", &format!("{}/{}", d.permission, d.project_scope));
+        self.audit(
+            Some(&d),
+            Some(ip),
+            "pair",
+            &d.name,
+            None,
+            "ok",
+            &format!("{}/{}", d.permission, d.project_scope),
+        );
         Resp {
             status: 201,
             body: json!({"api_version": API_VERSION, "data": {
@@ -993,7 +1068,9 @@ impl Remote {
             Err(x) => return x,
         };
         let Some(sid) = r.session_id.clone() else {
-            return ok(json!({"run_id": r.id, "available": false, "note": "실행 세션이 없습니다", "events": []}));
+            return ok(
+                json!({"run_id": r.id, "available": false, "note": "실행 세션이 없습니다", "events": []}),
+            );
         };
         let limit = q
             .get("limit")
@@ -1029,7 +1106,9 @@ impl Remote {
                     let start = chars.len().saturating_sub(4000);
                     json!({"available": true, "truncated": start > 0, "text": chars[start..].iter().collect::<String>()})
                 }
-                None => json!({"available": false, "note": "출력이 보존되지 않았습니다 (종료된 세션이며 '출력 보존' 설정이 꺼져 있음)"}),
+                None => {
+                    json!({"available": false, "note": "출력이 보존되지 않았습니다 (종료된 세션이며 '출력 보존' 설정이 꺼져 있음)"})
+                }
             })
         } else {
             None
@@ -1048,7 +1127,9 @@ impl Remote {
     /// Feed items after `cursor` for this device (non-blocking part of the long poll).
     pub fn feed_since(&self, c: &Caller, cursor: Option<&str>) -> Option<Resp> {
         match self.feed.since(cursor) {
-            feed::Since::Resync(now) => Some(ok(json!({"cursor": now, "resync": true, "items": []}))),
+            feed::Since::Resync(now) => {
+                Some(ok(json!({"cursor": now, "resync": true, "items": []})))
+            }
             feed::Since::Items(items, now) => {
                 let items: Vec<_> = items
                     .into_iter()
@@ -1064,7 +1145,9 @@ impl Remote {
     }
 
     pub fn request_status(&self, c: &Caller, request_id: &str) -> Resp {
-        match self.load::<RemoteRequest>("remote_requests", &format!("{}:{request_id}", c.device.id)) {
+        match self
+            .load::<RemoteRequest>("remote_requests", &format!("{}:{request_id}", c.device.id))
+        {
             Some(r) => Self::request_resp(&r),
             None => err(404, "not_found", "이 기기에서 받은 적 없는 요청 ID입니다"),
         }
@@ -1092,7 +1175,11 @@ impl Remote {
             "finished_at": r.finished_at,
         });
         Resp {
-            status: if r.status == req_status::UNKNOWN { 202 } else { r.http_status },
+            status: if r.status == req_status::UNKNOWN {
+                202
+            } else {
+                r.http_status
+            },
             body: json!({"api_version": API_VERSION, "data": view}),
         }
     }
@@ -1112,7 +1199,11 @@ impl Remote {
             return err(403, "forbidden", "이 기기는 조회 전용입니다");
         }
         let Some(request_id) = s(body, "request_id").filter(|r| valid_request_id(r)) else {
-            return err(400, "bad_request", "request_id(8–100자, 영문·숫자·-·_)가 필요합니다");
+            return err(
+                400,
+                "bad_request",
+                "request_id(8–100자, 영문·숫자·-·_)가 필요합니다",
+            );
         };
         let mut canon = body.clone();
         if let Some(o) = canon.as_object_mut() {
@@ -1148,10 +1239,18 @@ impl Remote {
                 return err(500, "internal", "요청 기록을 읽을 수 없습니다");
             };
             if old.body_hash != hash {
-                return err(409, "request_id_conflict", "같은 request_id로 다른 요청을 보냈습니다 — 새 요청에는 새 ID를 쓰세요");
+                return err(
+                    409,
+                    "request_id_conflict",
+                    "같은 request_id로 다른 요청을 보냈습니다 — 새 요청에는 새 ID를 쓰세요",
+                );
             }
             if old.status == req_status::ACCEPTED && self.inflight.lock().unwrap().contains(&key) {
-                return err(409, "request_in_progress", "같은 요청을 처리하는 중입니다 — 잠시 후 요청 결과를 조회하세요");
+                return err(
+                    409,
+                    "request_in_progress",
+                    "같은 요청을 처리하는 중입니다 — 잠시 후 요청 결과를 조회하세요",
+                );
             }
             return Self::request_resp(&old);
         }
@@ -1163,13 +1262,17 @@ impl Remote {
                 rec.status = req_status::COMPLETED.into();
                 rec.http_status = 200;
                 rec.result = v;
-                rec.message = "접수되어 처리했습니다 — 실제 실행 결과는 작업·실행 상태로 확인하세요".into();
+                rec.message =
+                    "접수되어 처리했습니다 — 실제 실행 결과는 작업·실행 상태로 확인하세요".into();
             }
             Err(e) => {
                 rec.status = req_status::REJECTED.into();
                 rec.http_status = e.status;
                 rec.error_code = e.body["error"]["code"].as_str().map(str::to_string);
-                rec.message = e.body["error"]["message"].as_str().unwrap_or("").to_string();
+                rec.message = e.body["error"]["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
             }
         }
         rec.finished_at = Some(now_rfc3339());
@@ -1180,7 +1283,11 @@ impl Remote {
             action,
             target,
             Some(&request_id),
-            if rec.status == req_status::COMPLETED { "ok" } else { "rejected" },
+            if rec.status == req_status::COMPLETED {
+                "ok"
+            } else {
+                "rejected"
+            },
             rec.error_code.as_deref().unwrap_or(""),
         );
         Self::request_resp(&rec)
@@ -1193,7 +1300,11 @@ impl Remote {
     /// Cancel / retry: the client must send the run id it saw.
     fn check_version(t: &Task, body: &Value) -> Result<(), Resp> {
         let Some(exp) = body.get("expected_run_id") else {
-            return Err(err(400, "bad_request", "expected_run_id(조회한 작업의 current_run_id, 없으면 null)가 필요합니다"));
+            return Err(err(
+                400,
+                "bad_request",
+                "expected_run_id(조회한 작업의 current_run_id, 없으면 null)가 필요합니다",
+            ));
         };
         let exp = exp.as_str().map(str::to_string);
         if exp != t.current_run_id {
@@ -1251,16 +1362,23 @@ impl Remote {
             base_ref: None,
         };
         self.write(c, "create_task", pid, Some(pid.into()), body, || {
-            let pl = input
-                .placement_id
-                .as_deref()
-                .ok_or_else(|| err(400, "bad_request", "placement_id(등록된 작업자)가 필요합니다"))?;
+            let pl = input.placement_id.as_deref().ok_or_else(|| {
+                err(
+                    400,
+                    "bad_request",
+                    "placement_id(등록된 작업자)가 필요합니다",
+                )
+            })?;
             let p = self
                 .orch
                 .placement(pl)
                 .map_err(|_| err(404, "not_found", "작업자를 찾을 수 없습니다"))?;
             if p.project_id != pid || p.role != "worker" || p.retired_at.is_some() {
-                return Err(err(422, "rejected", "이 프로젝트에 배치된 작업자가 아닙니다"));
+                return Err(err(
+                    422,
+                    "rejected",
+                    "이 프로젝트에 배치된 작업자가 아닙니다",
+                ));
             }
             let t = self
                 .orch
@@ -1275,14 +1393,25 @@ impl Remote {
             Ok(t) => t,
             Err(r) => return r,
         };
-        self.write(c, "approve_task", tid, Some(t.project_id.clone()), body, || {
-            let cur = self.orch.task(tid).map_err(Self::orch_err)?;
-            if cur.status != task_status::NEEDS_APPROVAL {
-                return Err(err(409, "already_handled", format!("승인 대기 상태가 아닙니다 (현재 {})", cur.status)));
-            }
-            let t = self.orch.approve_task(tid).map_err(Self::orch_err)?;
-            Ok(json!({"task_id": t.id, "status": t.status}))
-        })
+        self.write(
+            c,
+            "approve_task",
+            tid,
+            Some(t.project_id.clone()),
+            body,
+            || {
+                let cur = self.orch.task(tid).map_err(Self::orch_err)?;
+                if cur.status != task_status::NEEDS_APPROVAL {
+                    return Err(err(
+                        409,
+                        "already_handled",
+                        format!("승인 대기 상태가 아닙니다 (현재 {})", cur.status),
+                    ));
+                }
+                let t = self.orch.approve_task(tid).map_err(Self::orch_err)?;
+                Ok(json!({"task_id": t.id, "status": t.status}))
+            },
+        )
     }
 
     pub fn cancel(&self, c: &Caller, tid: &str, body: &Value) -> Resp {
@@ -1291,18 +1420,29 @@ impl Remote {
             Err(r) => return r,
         };
         let reason = s(body, "reason").unwrap_or_else(|| "핸드폰에서 취소".into());
-        self.write(c, "cancel_task", tid, Some(t.project_id.clone()), body, || {
-            let cur = self.orch.task(tid).map_err(Self::orch_err)?;
-            Self::check_version(&cur, body)?;
-            if task_status::is_terminal(&cur.status) {
-                return Err(err(409, "already_handled", format!("이미 종료된 작업입니다 ({})", cur.status)));
-            }
-            let rep = self
-                .orch
-                .cancel_task(tid, &clip(&reason, 200))
-                .map_err(Self::orch_err)?;
-            Ok(serde_json::to_value(rep).unwrap_or_default())
-        })
+        self.write(
+            c,
+            "cancel_task",
+            tid,
+            Some(t.project_id.clone()),
+            body,
+            || {
+                let cur = self.orch.task(tid).map_err(Self::orch_err)?;
+                Self::check_version(&cur, body)?;
+                if task_status::is_terminal(&cur.status) {
+                    return Err(err(
+                        409,
+                        "already_handled",
+                        format!("이미 종료된 작업입니다 ({})", cur.status),
+                    ));
+                }
+                let rep = self
+                    .orch
+                    .cancel_task(tid, &clip(&reason, 200))
+                    .map_err(Self::orch_err)?;
+                Ok(serde_json::to_value(rep).unwrap_or_default())
+            },
+        )
     }
 
     pub fn retry(&self, c: &Caller, tid: &str, body: &Value) -> Resp {
@@ -1325,21 +1465,28 @@ impl Remote {
         };
         let qid = s(body, "question_id").unwrap_or_default();
         let answer = s(body, "answer").unwrap_or_default();
-        self.write(c, "answer_question", rid, Some(r.project_id.clone()), body, || {
-            let cur = self.orch.run(rid).map_err(Self::orch_err)?;
-            let q = cur
-                .questions
-                .iter()
-                .find(|q| q.id == qid)
-                .ok_or_else(|| err(404, "not_found", "질문을 찾을 수 없습니다"))?;
-            if q.answer.is_some() {
-                return Err(err(409, "already_handled", "이미 답변한 질문입니다"));
-            }
-            self.orch
-                .answer_question(rid, &qid, &answer)
-                .map_err(Self::orch_err)?;
-            Ok(json!({"run_id": rid, "question_id": qid}))
-        })
+        self.write(
+            c,
+            "answer_question",
+            rid,
+            Some(r.project_id.clone()),
+            body,
+            || {
+                let cur = self.orch.run(rid).map_err(Self::orch_err)?;
+                let q = cur
+                    .questions
+                    .iter()
+                    .find(|q| q.id == qid)
+                    .ok_or_else(|| err(404, "not_found", "질문을 찾을 수 없습니다"))?;
+                if q.answer.is_some() {
+                    return Err(err(409, "already_handled", "이미 답변한 질문입니다"));
+                }
+                self.orch
+                    .answer_question(rid, &qid, &answer)
+                    .map_err(Self::orch_err)?;
+                Ok(json!({"run_id": rid, "question_id": qid}))
+            },
+        )
     }
 
     pub fn stop_manager(&self, c: &Caller, pid: &str, body: &Value) -> Resp {

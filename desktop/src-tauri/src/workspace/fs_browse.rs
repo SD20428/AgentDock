@@ -130,7 +130,11 @@ fn parent(loc: &Loc) -> Option<String> {
             return None;
         }
         let i = t.rfind('/')?;
-        Some(if i == 0 { "/".into() } else { t[..i].to_string() })
+        Some(if i == 0 {
+            "/".into()
+        } else {
+            t[..i].to_string()
+        })
     } else {
         Path::new(&loc.path)
             .parent()
@@ -203,7 +207,7 @@ pub fn list(loc: &Loc, files: bool, exts: &[String]) -> Result<Listing, String> 
                     .extension()
                     .map(|x| x.to_string_lossy().to_lowercase())
                     .unwrap_or_default();
-                if !exts.iter().any(|x| *x == ext) {
+                if !exts.contains(&ext) {
                     continue;
                 }
             }
@@ -457,11 +461,22 @@ mod tests {
         let l = list(&loc, true, &[]).unwrap();
         assert_eq!(l.entries[0].kind, "dir", "folders first");
         assert!(l.entries.iter().any(|e| e.name == "a.md"));
-        assert!(list(&loc, false, &[]).unwrap().entries.iter().all(|e| e.kind == "dir"));
-        assert!(list(&loc, true, &["log".into()]).unwrap().entries.iter().all(|e| e.kind == "dir"));
+        assert!(list(&loc, false, &[])
+            .unwrap()
+            .entries
+            .iter()
+            .all(|e| e.kind == "dir"));
+        assert!(list(&loc, true, &["log".into()])
+            .unwrap()
+            .entries
+            .iter()
+            .all(|e| e.kind == "dir"));
         let c = check(&loc);
         assert!(c.exists && c.readable && c.kind == "dir");
-        let missing = Loc { path: base.join("nope").display().to_string(), ..loc.clone() };
+        let missing = Loc {
+            path: base.join("nope").display().to_string(),
+            ..loc.clone()
+        };
         assert_eq!(check(&missing).error.as_deref(), Some("not_found"));
         assert!(list(&missing, true, &[]).is_err());
         let s = search(&loc, "train", true, 10, 5).unwrap();
@@ -475,10 +490,19 @@ mod tests {
         sp.favorite(loc.clone(), "dir", true);
         sp.favorite(loc, "dir", false);
         assert!(sp.favorites.is_empty());
-        let w = Loc { env: "wsl".into(), distro: Some("Ubuntu".into()), path: "/home/me".into() };
+        let w = Loc {
+            env: "wsl".into(),
+            distro: Some("Ubuntu".into()),
+            path: "/home/me".into(),
+        };
         assert_eq!(parent(&w).as_deref(), Some("/home"));
         assert_eq!(join(&w, "x"), "/home/me/x");
-        assert!(native(&Loc { env: "wsl".into(), distro: Some("Ubuntu".into()), path: "rel".into() }).is_err());
+        assert!(native(&Loc {
+            env: "wsl".into(),
+            distro: Some("Ubuntu".into()),
+            path: "rel".into()
+        })
+        .is_err());
         std::fs::remove_dir_all(&base).ok();
     }
 }

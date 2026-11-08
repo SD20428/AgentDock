@@ -682,7 +682,10 @@ fn fs_dispatch(core: &Arc<AppCore>, method: &str, p: &Value) -> Result<Value, St
     };
     let store = |s: &SavedPaths| -> Result<(), String> {
         core.storage
-            .set_setting("paths", &serde_json::to_string(s).map_err(|e| e.to_string())?)
+            .set_setting(
+                "paths",
+                &serde_json::to_string(s).map_err(|e| e.to_string())?,
+            )
             .map_err(|e| e.to_string())
     };
     match method {

@@ -128,10 +128,8 @@ pub fn task_context(inbox: &[Delivery], tasks: &[Task], names: &dyn Fn(&str) -> 
         s.push_str("(없음)\n");
         return s;
     }
-    let mut relevant: std::collections::HashSet<&str> = inbox
-        .iter()
-        .filter_map(|d| d.task_id.as_deref())
-        .collect();
+    let mut relevant: std::collections::HashSet<&str> =
+        inbox.iter().filter_map(|d| d.task_id.as_deref()).collect();
     // Parents and prerequisites of the relevant tasks keep their context.
     for _ in 0..3 {
         let extra: Vec<&str> = tasks
@@ -147,7 +145,8 @@ pub fn task_context(inbox: &[Delivery], tasks: &[Task], names: &dyn Fn(&str) -> 
         relevant.extend(extra);
     }
     let full = |t: &Task| {
-        !matches!(t.status.as_str(), ts::COMPLETED | ts::CANCELLED) || relevant.contains(t.id.as_str())
+        !matches!(t.status.as_str(), ts::COMPLETED | ts::CANCELLED)
+            || relevant.contains(t.id.as_str())
     };
     let shown: Vec<&Task> = tasks.iter().filter(|t| full(t)).collect();
     let rest: Vec<&Task> = tasks.iter().filter(|t| !full(t)).collect();

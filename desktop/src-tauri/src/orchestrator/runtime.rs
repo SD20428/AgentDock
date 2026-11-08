@@ -114,9 +114,16 @@ pub fn find_program_in_wsl(distro: &str, name: &str) -> Option<String> {
     use std::collections::HashMap;
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
-    static CACHE: Mutex<Option<HashMap<String, (Instant, Option<String>)>>> = Mutex::new(None);
+    type Cache = HashMap<String, (Instant, Option<String>)>;
+    static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
     let key = format!("{distro}\0{name}");
-    if let Some((t, v)) = CACHE.lock().unwrap().as_ref().and_then(|m| m.get(&key)).cloned() {
+    if let Some((t, v)) = CACHE
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&key))
+        .cloned()
+    {
         if t.elapsed() < Duration::from_secs(60) {
             return v;
         }
@@ -161,7 +168,12 @@ pub fn wsl_running() -> Option<Vec<String>> {
         .ok()?;
     let b = &out.stdout;
     let text = if b.len() >= 2 && b.iter().skip(1).step_by(2).take(8).all(|x| *x == 0) {
-        let u: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let u: Vec<u16> = b
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
         String::from_utf16_lossy(&u)
     } else {
         String::from_utf8_lossy(b).into_owned()
@@ -200,7 +212,10 @@ pub fn support_in_env(runtime: &str, wsl_distro: Option<&str>, may_start: bool) 
     s.available = found.is_some();
     s.program = found.map(|p| format!("{d}: {p}"));
     s.note = if s.available {
-        format!("WSL {d} 안의 {} — wsl.exe로 실행합니다. {}", s.label, s.note)
+        format!(
+            "WSL {d} 안의 {} — wsl.exe로 실행합니다. {}",
+            s.label, s.note
+        )
     } else {
         format!(
             "WSL {d} 안에서 {} CLI를 찾을 수 없습니다 (로그인 셸 PATH 기준). 그 배포판에 설치·로그인하세요.",
@@ -506,7 +521,10 @@ pub fn build(i: &LaunchInput) -> Result<Launch, String> {
     let launch = match i.runtime {
         "claude_code" => {
             let mut servers = serde_json::Map::new();
-            servers.insert("agentdock".into(), agentdock_server_with(i, exe_cmd.clone()));
+            servers.insert(
+                "agentdock".into(),
+                agentdock_server_with(i, exe_cmd.clone()),
+            );
             for s in i.extra_servers {
                 let k = server_key(&s.name);
                 if k == "agentdock" {

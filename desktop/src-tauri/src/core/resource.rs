@@ -178,7 +178,9 @@ impl ResourceMonitor {
                         cpu += proc_.cpu_usage();
                         mem += proc_.memory();
                         let name = proc_.name().to_string_lossy().into_owned();
-                        if name.eq_ignore_ascii_case("wsl.exe") || name.eq_ignore_ascii_case("wslhost.exe") {
+                        if name.eq_ignore_ascii_case("wsl.exe")
+                            || name.eq_ignore_ascii_case("wslhost.exe")
+                        {
                             wsl = true;
                         }
                         if ai_process.is_none() {
@@ -268,11 +270,24 @@ mod ai_tests {
         assert_eq!(classify_ai("Codex.exe", &[]), Some("codex"));
         let c = |s: &str| s.split(' ').map(str::to_string).collect::<Vec<_>>();
         assert_eq!(
-            classify_ai("node.exe", &c(r"node C:\npm\node_modules\@anthropic-ai\claude-code\cli.js")),
+            classify_ai(
+                "node.exe",
+                &c(r"node C:\npm\node_modules\@anthropic-ai\claude-code\cli.js")
+            ),
             Some("claude_code")
         );
-        assert_eq!(classify_ai("node", &c("node /usr/lib/node_modules/@openai/codex/bin/codex.js")), Some("codex"));
-        assert_eq!(classify_ai("node", &c("node server.js claude")), None, "a word in arguments is not evidence");
+        assert_eq!(
+            classify_ai(
+                "node",
+                &c("node /usr/lib/node_modules/@openai/codex/bin/codex.js")
+            ),
+            Some("codex")
+        );
+        assert_eq!(
+            classify_ai("node", &c("node server.js claude")),
+            None,
+            "a word in arguments is not evidence"
+        );
         assert_eq!(classify_ai("bash", &c("bash -c claude")), None);
     }
 }

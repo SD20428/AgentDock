@@ -52,10 +52,11 @@ pub async fn serve(
         tokio::spawn(async move {
             let _permit = permit;
             let _ = tcp.set_nodelay(true);
-            let tls = match tokio::time::timeout(Duration::from_secs(10), acceptor.accept(tcp)).await {
-                Ok(Ok(s)) => s,
-                _ => return,
-            };
+            let tls =
+                match tokio::time::timeout(Duration::from_secs(10), acceptor.accept(tcp)).await {
+                    Ok(Ok(s)) => s,
+                    _ => return,
+                };
             let ip = peer.ip().to_string();
             let svc = hyper::service::service_fn(move |req: Request<Incoming>| {
                 let remote = remote.clone();
@@ -108,7 +109,8 @@ fn pct_decode(s: &str) -> String {
         match b[i] {
             b'+' => out.push(b' '),
             b'%' if i + 2 < b.len() => {
-                match u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or("zz"), 16) {
+                match u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or("zz"), 16)
+                {
                     Ok(x) => {
                         out.push(x);
                         i += 2;
@@ -125,7 +127,10 @@ fn pct_decode(s: &str) -> String {
 
 /// Path segment ids: no separators or odd characters.
 fn id_ok(s: &str) -> bool {
-    !s.is_empty() && s.len() <= 100 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    !s.is_empty()
+        && s.len() <= 100
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 async fn blocking<F: FnOnce() -> Resp + Send + 'static>(f: F) -> Resp {
@@ -150,11 +155,21 @@ async fn handle(remote: Arc<Remote>, req: Request<Incoming>, ip: String) -> Resp
         .is_some_and(|v| v.starts_with("application/json"));
     let bytes = match Limited::new(req.into_body(), MAX_BODY).collect().await {
         Ok(c) => c.to_bytes(),
-        Err(_) => return respond(err(413, "payload_too_large", "요청 본문은 64 KiB까지입니다")),
+        Err(_) => {
+            return respond(err(
+                413,
+                "payload_too_large",
+                "요청 본문은 64 KiB까지입니다",
+            ))
+        }
     };
     let body: Value = if method == Method::POST {
         if !is_json {
-            return respond(err(415, "bad_request", "Content-Type: application/json이 필요합니다"));
+            return respond(err(
+                415,
+                "bad_request",
+                "Content-Type: application/json이 필요합니다",
+            ));
         }
         match serde_json::from_slice(&bytes) {
             Ok(v @ Value::Object(_)) => v,
@@ -231,7 +246,11 @@ async fn handle(remote: Arc<Remote>, req: Request<Incoming>, ip: String) -> Resp
                     .await
                     .unwrap_or(false);
                 if !alive {
-                    return respond(err(401, "device_revoked", "이 기기의 연결 권한이 취소되었습니다"));
+                    return respond(err(
+                        401,
+                        "device_revoked",
+                        "이 기기의 연결 권한이 취소되었습니다",
+                    ));
                 }
                 return respond(ok(json!({
                     "cursor": cursor.unwrap_or_default(),
@@ -256,7 +275,9 @@ async fn handle(remote: Arc<Remote>, req: Request<Incoming>, ip: String) -> Resp
             (&Method::GET, ["v1", "requests", id]) => r.request_status(&c, id),
             (&Method::POST, ["v1", "projects", pid, "messages"]) => r.send_goal(&c, pid, &body),
             (&Method::POST, ["v1", "projects", pid, "tasks"]) => r.create_task(&c, pid, &body),
-            (&Method::POST, ["v1", "projects", pid, "manager", "stop"]) => r.stop_manager(&c, pid, &body),
+            (&Method::POST, ["v1", "projects", pid, "manager", "stop"]) => {
+                r.stop_manager(&c, pid, &body)
+            }
             (&Method::POST, ["v1", "tasks", tid, "approve"]) => r.approve(&c, tid, &body),
             (&Method::POST, ["v1", "tasks", tid, "cancel"]) => r.cancel(&c, tid, &body),
             (&Method::POST, ["v1", "tasks", tid, "retry"]) => r.retry(&c, tid, &body),
