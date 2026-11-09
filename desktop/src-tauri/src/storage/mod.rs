@@ -781,6 +781,20 @@ impl StorageManager {
             .collect())
     }
 
+    /// Stored sessions (all, or one project's).
+    pub fn count_sessions(&self, project_id: Option<&str>) -> Result<u64> {
+        let c = self.conn.lock().unwrap();
+        let n: i64 = match project_id {
+            Some(p) => c.query_row(
+                "SELECT COUNT(*) FROM sessions WHERE project_id = ?1",
+                params![p],
+                |r| r.get(0),
+            )?,
+            None => c.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?,
+        };
+        Ok(n.max(0) as u64)
+    }
+
     pub fn get_session(&self, id: &str) -> Result<Option<SessionSnapshot>> {
         let c = self.conn.lock().unwrap();
         let data: Option<String> = c

@@ -285,3 +285,65 @@ async fn library_routes_over_rpc() {
         json!(true)
     );
 }
+
+/// Bulk restart and removal routes with the parameters the frontend sends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_and_remove_routes_over_rpc() {
+    let (c, _) = client().await;
+    let s = c
+        .call(
+            "create_session",
+            json!({"spec": {"shell": {"type": "posix"}, "command": "true", "project_id": "rp"}}),
+        )
+        .await
+        .unwrap();
+    let id = s["id"].as_str().unwrap().to_string();
+    let t0 = Instant::now();
+    while session_live(&c, &id).await {
+        assert!(t0.elapsed() < Duration::from_secs(20));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let plan = c
+        .call("restart_plan", json!({"project_id": "rp"}))
+        .await
+        .unwrap();
+    let item = plan["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == id.as_str())
+        .unwrap()
+        .clone();
+    assert!(item["blocked"].is_null(), "{item}");
+    let b = c
+        .call(
+            "restart_sessions",
+            json!({"batch_id": "rpc-1", "project_id": "rp", "targets": [{"id": id, "live": false}], "allow_running": false}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(b["id"], "rpc-1");
+    let t0 = Instant::now();
+    let done = loop {
+        let b = c
+            .call("restart_batch", json!({"batch_id": "rpc-1"}))
+            .await
+            .unwrap();
+        if b["done"].as_bool().unwrap() {
+            break b;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(20));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(done["items"][0]["status"], "started", "{done}");
+    let list = c.call("restart_batches", json!({})).await.unwrap();
+    assert_eq!(list[0]["id"], "rpc-1");
+    let nid = done["items"][0]["new_id"].as_str().unwrap().to_string();
+    c.call("stop_session", json!({"id": nid})).await.unwrap();
+    c.call("remove_session", json!({"id": id})).await.unwrap();
+    assert!(c
+        .call("get_session", json!({"id": id}))
+        .await
+        .unwrap()
+        .is_null());
+}

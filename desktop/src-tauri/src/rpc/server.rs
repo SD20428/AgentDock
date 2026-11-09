@@ -184,6 +184,10 @@ fn bus_push(msg: &BusMessage) -> Option<Value> {
         BusMessage::Resource(r) => json!({"event": "resource-sample", "data": r}),
         BusMessage::Notification(n) => json!({"event": "notification", "data": n}),
         BusMessage::Orchestration(v) => json!({"event": "orchestration-updated", "data": v}),
+        BusMessage::SessionRemoved { id, project_id } => {
+            json!({"event": "session-removed", "data": {"id": id, "project_id": project_id}})
+        }
+        BusMessage::Restart(v) => json!({"event": "restart-batch-updated", "data": v}),
     })
 }
 

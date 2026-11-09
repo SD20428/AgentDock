@@ -66,6 +66,31 @@ fn p_opt(p: &Value, k: &str) -> Option<String> {
     p.get(k).and_then(Value::as_str).map(str::to_string)
 }
 
+/// Whether a shell can be started here, from the shells detected once now.
+fn shell_check() -> crate::core::session::ShellCheck {
+    let shells = available_shells(&WorkspaceManager::detect_wsl().distros);
+    Arc::new(move |k| {
+        // WSL without a distro = the default distro: any detected one will do.
+        let default_wsl = matches!(k, crate::adapters::shell::ShellKind::Wsl { distro: None });
+        let found = shells.iter().find(|o| {
+            &o.shell == k
+                || (default_wsl && matches!(o.shell, crate::adapters::shell::ShellKind::Wsl { .. }))
+        });
+        match found {
+            Some(o) if o.available => Ok(()),
+            Some(o) => Err(format!(
+                "셸을 사용할 수 없습니다: {}{}",
+                o.label,
+                o.note
+                    .as_deref()
+                    .map(|n| format!(" ({n})"))
+                    .unwrap_or_default()
+            )),
+            None => Err(format!("이 환경에 없는 셸입니다: {}", k.label())),
+        }
+    })
+}
+
 fn to_value<T: Serialize>(v: T) -> Result<Value, String> {
     serde_json::to_value(v).map_err(|e| e.to_string())
 }
@@ -124,6 +149,33 @@ pub fn dispatch(
         ),
         "restart_session" => to_value(
             s.restart_session(&p_str(p, "id")?)
+                .map_err(|e| e.to_string())?,
+        ),
+        "restart_plan" => {
+            let check = shell_check();
+            to_value(s.restart_plan(p_opt(p, "project_id").as_deref(), &check))
+        }
+        "restart_sessions" => {
+            let targets: Vec<crate::core::session::RestartTarget> =
+                serde_json::from_value(p.get("targets").cloned().unwrap_or(Value::Null))
+                    .map_err(|e| format!("invalid targets: {e}"))?;
+            to_value(
+                s.restart_sessions(
+                    &p_str(p, "batch_id")?,
+                    p_opt(p, "project_id").as_deref(),
+                    targets,
+                    p.get("allow_running")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    shell_check(),
+                )
+                .map_err(|e| e.to_string())?,
+            )
+        }
+        "restart_batch" => to_value(s.restart_batch(&p_str(p, "batch_id")?)),
+        "restart_batches" => to_value(s.restart_batches()),
+        "cancel_restart_batch" => to_value(
+            s.cancel_restart_batch(&p_str(p, "batch_id")?)
                 .map_err(|e| e.to_string())?,
         ),
         "list_sessions" => to_value(s.list_sessions()),

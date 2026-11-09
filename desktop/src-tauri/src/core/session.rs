@@ -389,6 +389,13 @@ pub struct SessionSnapshot {
     /// Orchestrator run (project task / manager turn) executed by this session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
+    /// Ended session this one was restarted from (explicit restart).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restarted_from: Option<String>,
+    /// New session started from this one (explicit restart). Set once: the
+    /// same source is never restarted twice (no duplicate processes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restarted_to: Option<String>,
 }
 
 pub type OutputSink = Box<dyn Fn(String) -> bool + Send + Sync>;
@@ -680,6 +687,8 @@ struct Inner {
     notifier: RwLock<Option<Arc<NotificationManager>>>,
     resolver: RwLock<Option<ProjectResolver>>,
     ticks: AtomicU64,
+    /// Sources being restarted (single or bulk) and the bulk batches.
+    restart: restart::RestartState,
 }
 
 #[derive(Clone)]
@@ -716,6 +725,7 @@ impl SessionManager {
             notifier: RwLock::new(None),
             resolver: RwLock::new(None),
             ticks: AtomicU64::new(0),
+            restart: restart::RestartState::default(),
         });
         Self::spawn_ticker(Arc::downgrade(&inner));
         Self { inner }
@@ -1158,6 +1168,8 @@ impl SessionManager {
                 last_received_at: None,
                 git_baseline: None,
                 run_id: None,
+                restarted_from: None,
+                restarted_to: None,
             }
         });
         if !from_storage && snap.git_baseline.is_none() {
@@ -1420,6 +1432,15 @@ impl SessionManager {
 
     /// Create and start a managed session.
     pub fn create_session(&self, spec: SessionSpec) -> Result<SessionSnapshot, SessionError> {
+        self.create_session_from(spec, None)
+    }
+
+    /// `create_session`, recording the session it was restarted from.
+    fn create_session_from(
+        &self,
+        spec: SessionSpec,
+        restarted_from: Option<&str>,
+    ) -> Result<SessionSnapshot, SessionError> {
         let cols = spec.cols.unwrap_or(120);
         let rows = spec.rows.unwrap_or(30);
         let (adapter_id, log) = resolve_log_spec(&spec).map_err(SessionError::InvalidRequest)?;
@@ -1532,6 +1553,8 @@ impl SessionManager {
             last_received_at: None,
             git_baseline: None,
             run_id: spec.run_id.clone(),
+            restarted_from: restarted_from.map(str::to_string),
+            restarted_to: None,
         };
         if let Some(c) = user_category {
             snap.category = c.into();
@@ -2184,35 +2207,50 @@ impl SessionManager {
     }
 
     /// Start a new session from the request of an ended one (explicit user
-    /// action). The ended session stays in the list as history.
+    /// action). The ended session stays in the list as history and records
+    /// the new one; a source already restarted (or being restarted) is refused,
+    /// so double clicks or two windows never start two processes from it.
     pub fn restart_session(&self, id: &str) -> Result<SessionSnapshot, SessionError> {
         let s = self.get(id)?;
-        if !s.is_managed() {
-            return Err(SessionError::InvalidRequest(
-                "observed sessions cannot be restarted".into(),
-            ));
-        }
         if !s.ended.load(Ordering::Acquire) || s.killer.lock().unwrap().is_some() {
-            return Err(SessionError::InvalidRequest(
-                "session is still running".into(),
-            ));
+            if s.is_managed() {
+                return Err(SessionError::InvalidRequest(
+                    "session is still running".into(),
+                ));
+            }
+        }
+        if let Some((_, why)) = self.restart_block(&s, None, false) {
+            return Err(SessionError::InvalidRequest(why));
+        }
+        let _claim = self
+            .claim_restart(id, "single")
+            .map_err(SessionError::InvalidRequest)?;
+        self.start_restarted(id, &s)
+    }
+
+    /// New session from `s`'s stored request; records the link both ways.
+    /// The caller holds the restart claim of `id`.
+    fn start_restarted(&self, id: &str, s: &Entry) -> Result<SessionSnapshot, SessionError> {
+        // Checked under the claim: a restart that finished just before ours wins.
+        if let Some(n) = s.meta.lock().unwrap().restarted_to.clone() {
+            return Err(SessionError::InvalidRequest(format!(
+                "이미 새 세션({})으로 재실행되었습니다",
+                &n[..n.len().min(8)]
+            )));
         }
         let mut spec = s.spec.lock().unwrap().clone().ok_or_else(|| {
             SessionError::InvalidRequest("original request is not available".into())
         })?;
-        if spec.exec.is_some() {
-            return Err(SessionError::InvalidRequest(
-                "프로젝트 작업 실행은 프로젝트 화면에서 재시도하세요 (새 실행 시도로 기록됩니다)"
-                    .into(),
-            ));
-        }
         {
             let m = s.meta.lock().unwrap();
             spec.name = Some(m.name.clone());
             spec.category =
                 (m.category_source == category::SOURCE_USER).then(|| m.category.clone());
         }
-        self.create_session(spec)
+        let snap = self.create_session_from(spec, Some(id))?;
+        s.meta.lock().unwrap().restarted_to = Some(snap.id.clone());
+        self.publish_snapshot(id, s, true);
+        Ok(snap)
     }
 
     /// Change (or with `None` reset to automatic) the display category. Only
@@ -2416,22 +2454,43 @@ impl SessionManager {
             .unwrap_or(0)
     }
 
-    /// Forget a finished session (events stay in history).
+    /// Forget a finished session (events, transitions and project run history
+    /// stay). Every connected view is told so it drops the session.
     pub fn remove_session(&self, id: &str) -> Result<(), SessionError> {
+        let mut project_id = None;
         if let Ok(s) = self.get(id) {
             if s.killer.lock().unwrap().is_some() {
                 return Err(SessionError::InvalidRequest(
                     "cannot remove a running session".into(),
                 ));
             }
+            if self.restart_claimed(id) {
+                return Err(SessionError::InvalidRequest(
+                    "재실행이 진행 중인 세션은 삭제할 수 없습니다. 재실행이 끝난 뒤 다시 시도하세요".into(),
+                ));
+            }
+            project_id = s.meta.lock().unwrap().project_id.clone();
             self.inner.sessions.write().unwrap().remove(id);
+        } else if let Ok(Some(stored)) = self.inner.storage.get_session(id) {
+            project_id = stored.project_id;
         }
         self.inner
             .storage
             .delete_session(id)
-            .map_err(|e| SessionError::Io(e.to_string()))
+            .map_err(|e| SessionError::Io(e.to_string()))?;
+        self.inner.bus.publish(BusMessage::SessionRemoved {
+            id: id.to_string(),
+            project_id,
+        });
+        Ok(())
     }
 }
+
+#[path = "session_restart.rs"]
+mod restart;
+pub use restart::{
+    RestartBatch, RestartCandidate, RestartItem, RestartPlan, RestartTarget, ShellCheck,
+};
 
 /// First line of a file (at most 64 KB), without the line break.
 fn read_first_line(path: &std::path::Path) -> Option<String> {

@@ -27,6 +27,13 @@ pub enum BusMessage {
     Notification(Notification),
     /// Project work changed (tasks, runs, placements, inbox): `{project_id}`.
     Orchestration(serde_json::Value),
+    /// A session was deleted from the list (`remove_session`): views drop it.
+    SessionRemoved {
+        id: String,
+        project_id: Option<String>,
+    },
+    /// Progress of a bulk restart (`RestartBatch` as JSON).
+    Restart(serde_json::Value),
 }
 
 #[derive(Clone)]

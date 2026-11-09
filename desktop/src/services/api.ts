@@ -58,6 +58,8 @@ import type {
   RuntimeSupport,
   Task,
   TaskInput,
+  RestartBatch,
+  RestartPlan,
 } from "../types";
 
 export interface OutputChunk {
@@ -82,6 +84,14 @@ export const api = {
   writeInput: (id: string, data: string) => rpc<void>("write_input", { id, data }),
   resizeSession: (id: string, cols: number, rows: number) => rpc<void>("resize_session", { id, cols, rows }),
   restartSession: (id: string) => rpc<SessionSnapshot>("restart_session", { id }),
+  /** Sessions of the scope (all, or one project's) and whether each can be restarted. Read-only. */
+  restartPlan: (projectId: string | null) => rpc<RestartPlan>("restart_plan", { project_id: projectId }),
+  /** Start a bulk restart; idempotent on `batchId` (a resend starts nothing new). */
+  restartSessions: (batchId: string, projectId: string | null, targets: Array<{ id: string; live: boolean }>, allowRunning: boolean) =>
+    rpc<RestartBatch>("restart_sessions", { batch_id: batchId, project_id: projectId, targets, allow_running: allowRunning }),
+  restartBatch: (batchId: string) => rpc<RestartBatch | null>("restart_batch", { batch_id: batchId }),
+  restartBatches: () => rpc<RestartBatch[]>("restart_batches"),
+  cancelRestartBatch: (batchId: string) => rpc<RestartBatch>("cancel_restart_batch", { batch_id: batchId }),
   /** null = back to automatic. Metadata only; the process is untouched. */
   setSessionCategory: (id: string, category: SessionCategory | null) => rpc<SessionSnapshot>("set_session_category", { id, category }),
   setAiIdentity: (id: string, runtime: string | null, retry = false) => rpc<SessionSnapshot>("set_ai_identity", { id, runtime, retry }),

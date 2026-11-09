@@ -50,6 +50,10 @@ export interface ShellOption {
 export interface SessionSnapshot {
   /** Orchestrator run executed by this session (project task / manager turn). */
   run_id?: string | null;
+  /** Ended session this one was restarted from (explicit restart). */
+  restarted_from?: string | null;
+  /** New session started from this one (set once; never restarted twice). */
+  restarted_to?: string | null;
   id: string;
   name: string;
   kind: "managed" | "observed";
@@ -1077,4 +1081,55 @@ export interface AiIdentity {
   pid: number | null;
   manual: boolean;
   updated_at: string;
+}
+
+// ---- session restart (single / bulk) ----
+
+export type RestartBlockKind = "observed" | "orchestrated" | "no_spec" | "restarted" | "busy" | "cwd_missing" | "shell_missing";
+
+export interface RestartCandidate {
+  id: string;
+  name: string;
+  kind: "managed" | "observed";
+  project_id: string | null;
+  shell_label: string;
+  command: string | null;
+  cwd: string | null;
+  state: SessionState;
+  live: boolean;
+  created_at: string;
+  /** null: can be restarted. */
+  blocked: string | null;
+  block_kind: RestartBlockKind | null;
+  restarted_to: string | null;
+}
+
+export interface RestartPlan {
+  project_id: string | null;
+  items: RestartCandidate[];
+  /** Older stored sessions of the scope not listed (never restartable). */
+  omitted_history: number;
+}
+
+export type RestartItemStatus = "pending" | "stopping" | "starting" | "started" | "failed" | "excluded" | "check" | "cancelled";
+
+export interface RestartItem {
+  source_id: string;
+  name: string;
+  project_id: string | null;
+  was_live: boolean;
+  status: RestartItemStatus;
+  reason: string | null;
+  new_id: string | null;
+  updated_at: string;
+}
+
+export interface RestartBatch {
+  id: string;
+  project_id: string | null;
+  created_at: string;
+  allow_running: boolean;
+  cancel_requested: boolean;
+  done: boolean;
+  items: RestartItem[];
 }

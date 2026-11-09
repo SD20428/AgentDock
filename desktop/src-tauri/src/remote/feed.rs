@@ -142,6 +142,11 @@ impl Feed {
                         );
                     }
                 }
+                Ok(BusMessage::SessionRemoved { id, project_id }) => {
+                    if project_id.is_some() {
+                        self.push("session", project_id, Some(id), None);
+                    }
+                }
                 Ok(_) => {}
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                     self.push("resync", None, None, None);
