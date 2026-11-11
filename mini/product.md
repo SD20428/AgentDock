@@ -151,6 +151,36 @@ cancel <작업ID>
 - 아래 버튼: 작업 추가, 실행, 취소, 병합.
 - 실행 중인 작업이 있어도 화면이 멈추면 안 된다. 백그라운드 스레드의 결과는 `queue.Queue`와 `root.after()`로 화면에 전달한다.
 
+### 4-6. 관리 AI (`manager.py`, `mock_manager.py`)
+
+전체 작업을 하위 작업으로 나누고, 끝난 작업을 검토하고, 병합 충돌을 **충돌 블록 단위로** 해결한다.
+관리 AI는 파일을 고치지 않고 JSON으로 답만 한다.
+
+```python
+class ManagerError(Exception): ...          # 관리 AI 호출 실패(설치 안 됨, 시간 초과, 응답 형식 오류)
+MANAGER_KINDS = ("mock", "claude", "codex")
+
+def plan_tasks(goal, project_path, manager="mock", worker_agent="mock", max_tasks=5) -> list[dict]
+    # [{"title": str, "input": str, "agent": str}, ...]  1개 이상, max_tasks 이하. 실패 시 ManagerError
+def review_task(task, diff, manager="mock") -> dict
+    # {"approve": bool, "reason": str}. 실패 시 ManagerError
+def resolve_conflict(path, text, context, manager="mock") -> str | None
+    # 충돌 블록만 해결한 전체 파일 내용. 해결할 수 없으면 None(예외 없음)
+    # context = {"base_branch", "branch", "task_title", "task_input"}
+```
+
+- **호출**: `claude -p "<프롬프트>" --output-format text`(쓰기 권한 옵션 없음) 또는 `codex exec --sandbox read-only "<프롬프트>"`를 쉘 없이 실행한다. cwd는 프로젝트 폴더, 시간 제한은 180초. 실행 파일이 없으면 `ManagerError("claude 가 설치돼 있지 않습니다")`.
+- **응답**: 프롬프트(모듈 상단 한국어 상수)에서 JSON으로 답하도록 요구하고, 응답 안의 첫 JSON 객체나 배열을 찾는다(앞뒤 설명문, ``` 코드 블록 허용). 형식이 틀리면 한 번 더 요청하고, 또 틀리면 `ManagerError`.
+- **분할 규칙**: 프롬프트에 목표, `git ls-files` 상위 200개, "서로 다른 파일을 고치도록", "혼자 완료·검증 가능하게", 최대 개수를 넣는다. 결과에서 빈 제목·빈 입력·중복 제목을 지우고 `max_tasks`로 자르며, 허용되지 않은 agent는 `worker_agent`로 바꾼다(`shell`은 사용자가 작업자로 `shell`을 골랐을 때만 허용). 남은 작업이 없으면 `ManagerError`.
+- **검토 규칙**: diff가 비면 `변경 없음`으로 거부, 상태가 `done`이 아니면 거부(AI에 묻지 않음). 그 밖에는 작업 지시와 diff(최대 2만 자, 넘으면 "생략됨")를 주고 "지시와 무관한 변경, 비밀 정보, 대량 삭제는 거부" 기준으로 묻는다.
+- **충돌 해결 규칙**
+  - `split_conflicts(text)`가 파일을 일반 구간과 충돌 블록(ours, theirs, diff3의 base)으로 나눈다. 표시가 짝이 맞지 않으면 `None`.
+  - 충돌 블록마다 따로 AI에게 블록 내용, 앞뒤 일반 구간 각 10줄, 파일 경로, context를 보내 `{"resolved": "..."}` 또는 `{"unresolvable": "이유"}`를 받는다.
+  - `apply_resolutions(segments, resolutions)`가 일반 구간은 **원문 그대로**, 블록 자리에는 답을 넣어 합친다. 블록 밖 내용은 원문과 바이트 단위로 같다.
+  - 블록 하나라도 해결 불가이거나, 형식이 틀리거나, 결과에 충돌 표시가 남으면 파일 전체를 `None`으로 돌려준다(부분 해결 금지).
+  - 바이너리 파일이나 10만 자를 넘는 파일은 AI에 보내지 않고 `None`.
+- **mock 관리 AI**(오프라인 시연·테스트): 분할은 목표를 줄바꿈, `,`, ` 그리고 `로 나눈다. 검토는 diff가 있으면 승인하고, 지시에 `거부`가 있으면 거부한다. 충돌은 "ours 다음에 theirs"로 합치고(같으면 하나), `해결불가`가 있으면 unresolvable. 실제 AI와 같은 프롬프트 → JSON 응답 → 파싱 경로를 거친다.
+
 ## 5. 폴더 구조
 
 ```
@@ -174,6 +204,8 @@ mini/
 │   ├── scheduler.py
 │   ├── overlap.py
 │   ├── mock_agent.py
+│   ├── manager.py          # 관리 AI (분할·검토·충돌 블록 해결)
+│   ├── mock_manager.py     # 오프라인 시연용 가짜 관리 AI
 │   └── gui.py
 ├── tests/                  # Python unittest
 └── docs/
@@ -222,7 +254,7 @@ mini/
 
 ## 9. 범위 밖 (만들지 않음)
 
-- 관리 AI가 작업을 스스로 나누고 위임하는 오케스트레이션, MCP, 훅
+- MCP 도구로 작업을 위임하는 대화형 오케스트레이션, 훅(관리 AI는 4-6의 한 번 묻고 답받는 방식만 쓴다)
 - 모바일·원격 접속, 기기 등록, 인증
 - Tauri/React/Rust 코드 재사용이나 빌드
 - push/pull/clone 같은 원격 Git 작업

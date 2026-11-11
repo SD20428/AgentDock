@@ -23,11 +23,40 @@ class ProjectRegistrationTest(TempEnvTestCase):
         self.assertTrue(gitops.has_commit(folder))
         self.assertEqual((folder / ".gitignore").read_text(), "*\n")  # 기존 .gitignore 는 그대로
 
-    def test_non_repo_without_init_is_refused(self):
+    def test_non_repo_is_prepared_automatically(self):
         folder = self.make_folder(files={"a.txt": "a"})
-        with self.assertRaises(gitops.GitError):
-            add_project(self.db, "demo", folder)
+        project = add_project(self.db, "demo", folder)  # 옵션 없이
+        self.assertTrue(project["created_repo"])
+        self.assertEqual(project["base_branch"], "main")
+        self.assertEqual(git(folder, "log", "--format=%s").strip(), "AgentDock Mini: 첫 커밋")
+        self.assertEqual(git(folder, "ls-files").split(), [".gitignore", "a.txt"])
+        # 이미 저장소면 새로 만들지 않는다
+        self.assertEqual(gitops.ensure_repo(folder), ("main", False))
+
+    def test_existing_repo_without_commit_gets_first_commit(self):
+        folder = self.make_folder(files={"a.txt": "a"})
+        git(folder, "init", "-q", "-b", "main")
+        self.assertEqual(gitops.ensure_repo(folder), ("main", True))
+        self.assertTrue(gitops.has_commit(folder))
+
+    def test_non_repo_with_no_init_is_refused(self):
+        folder = self.make_folder(files={"a.txt": "a"})
+        with self.assertRaisesRegex(gitops.GitError, "--no-init"):
+            add_project(self.db, "demo", folder, allow_init=False)
         self.assertFalse((folder / ".git").exists())
+        self.assertEqual(self.db.list_projects(), [])
+
+    def test_subfolder_of_other_repo_is_refused(self):
+        folder = self.make_folder(files={"sub/a.txt": "a"})
+        gitops.prepare_project(folder)
+        with self.assertRaisesRegex(gitops.GitError, "하위 폴더"):
+            add_project(self.db, "sub", folder / "sub")
+
+    def test_sensitive_files_block_automatic_first_commit(self):
+        folder = self.make_folder(files={"app.py": "x\n", "server.key": "secret"})
+        with self.assertRaisesRegex(gitops.GitError, r"server\.key"):
+            add_project(self.db, "demo", folder)  # 자동 준비여도 비밀 파일이 있으면 거부
+        self.assertFalse(gitops.has_commit(folder))
         self.assertEqual(self.db.list_projects(), [])
 
     def test_sensitive_files_block_first_commit(self):

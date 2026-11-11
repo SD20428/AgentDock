@@ -1,14 +1,16 @@
 """tkinter 화면:  python -m agentdock_mini gui
 
- ┌ 프로젝트 ┐┌──── 작업 표 ────┐┌ 로그 | 변경 | 겹침 ┐
- │ 목록     ││ ID 제목 ... 상태 ││                   │
- │ [추가]   ││                 ││                   │
- └──────────┘└─────────────────┘└───────────────────┘
+ ┌ 프로젝트 ┐┌──── 작업 표 ────┐┌ 로그 | 변경 | 겹침 | 전체 작업 ┐
+ │ 목록     ││ ID 제목 ... 상태 ││                               │
+ │ [추가]   ││                 ││                               │
+ └──────────┘└─────────────────┘└───────────────────────────────┘
+  전체 작업: [..............]  관리 AI:[mock] 작업 AI:[mock] [관리 AI로 실행] [중단]
   [작업 추가] [실행] [취소] [병합]   동시 실행: [2]
 
 화면이 멈추지 않도록 오래 걸리는 일(실행, 병합, 겹침 검사)은 백그라운드 스레드에서 하고,
 그 결과는 queue.Queue 에 넣은 뒤 root.after() 로 주기적으로 꺼내 화면에 반영한다.
 tkinter 위젯은 화면 스레드에서만 만진다.
+화면과 무관한 판단·문자열 만들기는 gui_logic.py 에 있다(tkinter 없이 테스트 가능).
 """
 import queue
 import threading
@@ -16,23 +18,20 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from . import gitops
-from .actions import ActionError, add_project, merge_task, task_changes
-from .db import AGENTS, DEFAULT_TIMEOUT, STATUS_LABELS, task_label
-from .overlap import check_project, josa
+from .actions import REPO_CREATED_MSG, ActionError, add_project, merge_task, task_changes
+from . import pipeline
+from .db import AGENTS, DEFAULT_TIMEOUT
+from .gui_logic import (FINISHED_STATUSES, STATUS_COLORS, close_needs_confirm, default_project_name,
+                        diff_chunks, log_tag, merge_block_reason, merge_confirm_message,
+                        needs_user_message, overlap_chunks, parse_parallel, parse_task_form,
+                        pipeline_event_lines, run_finished_is_alert, status_bar_text, task_row)
+from .overlap import check_project
 from .runner import RunnerError
 from .scheduler import Scheduler, cancel_task
 
-STATUS_COLORS = {
-    "queued": "#6b7280",     # 회색
-    "running": "#2563eb",    # 파랑
-    "done": "#16a34a",       # 초록
-    "failed": "#dc2626",     # 빨강
-    "cancelled": "#d97706",  # 주황
-    "merged": "#7c3aed",     # 보라
-}
 POLL_MS = 150           # 큐 확인 주기
 REFRESH_MS = 1000       # DB 다시 읽기 주기(다른 터미널에서 바뀐 상태 반영)
-USER_ERRORS = (ActionError, gitops.GitError, RunnerError, ValueError)
+USER_ERRORS = (ActionError, gitops.GitError, RunnerError, ValueError, pipeline.RunStopped)
 
 
 class App:
@@ -41,6 +40,9 @@ class App:
         self.db = db
         self.events = queue.Queue()      # 백그라운드 스레드 → 화면
         self.run_thread = None
+        self.auto_thread = None          # 관리 AI 자동 흐름 스레드
+        self.auto_stop = threading.Event()
+        self.idle_text = "준비"            # 실행 중이 아닐 때 상태 표시줄 글
         self.projects = []
         self.shown_task = None           # 오른쪽에 보여 주는 작업 ID
         self.shown_seq = 0               # 로그를 어디까지 보여 줬는지
@@ -107,8 +109,26 @@ class App:
         self.overlap_text = self._scrolled_text(overlap_frame)
         self.overlap_text.tag_configure("warn", foreground="#d97706")
         right.add(overlap_frame, text="겹침 경고")
+        self.auto_text = self._text_tab(right, "전체 작업")
+        self.auto_text.tag_configure("warn", foreground="#be123c")
         self.notebook = right
         main.add(right, weight=3)
+
+        # 아래 첫 줄: 전체 작업 → 관리 AI 로 실행
+        auto = ttk.Frame(self.root)
+        auto.pack(fill=tk.X, padx=6, pady=(0, 4))
+        ttk.Label(auto, text="전체 작업:").pack(side=tk.LEFT)
+        self.goal_var = tk.StringVar()
+        ttk.Entry(auto, textvariable=self.goal_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(2, 8))
+        self.manager_var = tk.StringVar(value="mock")
+        self.worker_var = tk.StringVar(value="mock")
+        for text, var, values in (("관리 AI:", self.manager_var, pipeline.MANAGER_CHOICES),
+                                  ("작업 AI:", self.worker_var, pipeline.WORKER_CHOICES)):
+            ttk.Label(auto, text=text).pack(side=tk.LEFT)
+            ttk.Combobox(auto, textvariable=var, values=values, state="readonly",
+                         width=7).pack(side=tk.LEFT, padx=(2, 8))
+        ttk.Button(auto, text="관리 AI로 실행", command=self.on_auto).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(auto, text="중단", command=self.on_auto_stop).pack(side=tk.LEFT)
 
         # 아래: 버튼과 상태 표시줄
         bottom = ttk.Frame(self.root)
@@ -117,7 +137,7 @@ class App:
                           ("취소", self.on_cancel), ("병합", self.on_merge)):
             ttk.Button(bottom, text=text, command=cmd).pack(side=tk.LEFT, padx=(0, 4))
         ttk.Label(bottom, text="동시 실행:").pack(side=tk.LEFT, padx=(12, 2))
-        self.parallel = tk.IntVar(value=2)
+        self.parallel = tk.StringVar(value="2")  # 숫자가 아닌 값도 받아서 parse_parallel 로 확인
         ttk.Spinbox(bottom, from_=1, to=8, width=3, textvariable=self.parallel).pack(side=tk.LEFT)
         self.status_var = tk.StringVar(value="준비")
         ttk.Label(bottom, textvariable=self.status_var).pack(side=tk.RIGHT)
@@ -181,8 +201,7 @@ class App:
             if iid not in ids:
                 self.tree.delete(iid)
         for t in tasks:
-            values = (task_label(t["id"]), t["title"], t["agent"],
-                      STATUS_LABELS.get(t["status"], t["status"]), t["branch"] or "-")
+            values = task_row(t)
             iid = str(t["id"])
             if self.tree.exists(iid):
                 self.tree.item(iid, values=values, tags=(t["status"],))
@@ -192,9 +211,10 @@ class App:
             self.tree.selection_set(str(keep))
         elif self.shown_task and not self.tree.exists(str(self.shown_task)):
             self.show_task(None)
-        running = sum(1 for t in tasks if t["status"] == "running")
-        busy = self.run_thread is not None and self.run_thread.is_alive()
-        self.status_var.set(f"실행 중 {running}개" if running or busy else "준비")
+        self.status_var.set(status_bar_text(tasks, self._run_busy(), self.idle_text))
+
+    def _run_busy(self):
+        return any(th is not None and th.is_alive() for th in (self.run_thread, self.auto_thread))
 
     def show_task(self, task_id):
         """오른쪽 탭에 작업의 로그와 변경을 보여 준다."""
@@ -214,8 +234,7 @@ class App:
         at_bottom = self.log_text.yview()[1] >= 0.999
         self.log_text.configure(state=tk.NORMAL)
         for r in rows:
-            tag = r["stream"] if r["stream"] in ("stderr", "system") else None
-            self.log_text.insert(tk.END, r["line"] + "\n", tag or ())
+            self.log_text.insert(tk.END, r["line"] + "\n", log_tag(r["stream"]) or ())
             self.shown_seq = r["seq"]
         self.log_text.configure(state=tk.DISABLED)
         if at_bottom:
@@ -233,21 +252,18 @@ class App:
             return
         for f in files:
             self.diff_files.insert(tk.END, f)
-        chunks = []
-        for line in diff.splitlines(keepends=True):
-            tag = None
-            if line.startswith("+") and not line.startswith("+++"):
-                tag = "add"
-            elif line.startswith("-") and not line.startswith("---"):
-                tag = "del"
-            elif line.startswith("@@"):
-                tag = "hunk"
-            chunks.append((line, tag))
-        self._set_text(self.diff_text, chunks or [("변경된 파일이 없습니다.\n", None)])
+        self._set_text(self.diff_text, diff_chunks(diff))
 
     # ---------- 백그라운드 → 화면 ----------
 
     def _poll(self):
+        # 처리 중 예외가 나도 다음 확인은 반드시 예약한다(안 그러면 화면 갱신이 영원히 멈춘다).
+        try:
+            self._drain_events()
+        finally:
+            self.root.after(POLL_MS, self._poll)
+
+    def _drain_events(self):
         changed = False
         try:
             while True:
@@ -257,7 +273,7 @@ class App:
                         self.append_new_logs()
                 elif kind == "status":
                     changed = True
-                    if task_id == self.shown_task and data in ("done", "failed", "cancelled"):
+                    if task_id == self.shown_task and data in FINISHED_STATUSES:
                         self.show_diff(task_id)
                 elif kind == "finished":
                     changed = True
@@ -267,6 +283,8 @@ class App:
                     messagebox.showinfo("AgentDock Mini", data)
                 elif kind == "overlap":
                     self._show_overlap(data)
+                elif kind == "pipeline":
+                    changed = self._show_pipeline_event(task_id, data) or changed
                 elif kind == "merged":
                     changed = True
                     self.show_diff(self.shown_task)
@@ -274,12 +292,13 @@ class App:
             pass
         if changed:
             self.refresh_tasks()
-        self.root.after(POLL_MS, self._poll)
 
     def _periodic_refresh(self):
-        self.refresh_tasks()
-        self.append_new_logs()
-        self.root.after(REFRESH_MS, self._periodic_refresh)
+        try:
+            self.refresh_tasks()
+            self.append_new_logs()
+        finally:
+            self.root.after(REFRESH_MS, self._periodic_refresh)
 
     def _background(self, func, *args):
         """func 를 스레드에서 실행하고, 사용자 오류는 큐로 화면에 알린다."""
@@ -294,30 +313,90 @@ class App:
         th.start()
         return th
 
+    def _show_pipeline_event(self, kind, data):
+        """자동 흐름 이벤트를 '전체 작업' 탭에 쓰고, 필요하면 알림 창을 띄운다. 작업 표를 새로 그려야 하면 True."""
+        if kind == "log":  # 하위 작업 로그는 작업을 선택하면 로그 탭에서 본다
+            if data["task_id"] == self.shown_task:
+                self.append_new_logs()
+            return False
+        lines = pipeline_event_lines(kind, data)
+        if lines:
+            tag = "warn" if kind == "needs_user" else None
+            self.auto_text.configure(state=tk.NORMAL)
+            for line in lines:
+                self.auto_text.insert(tk.END, line + "\n", tag or ())
+            self.auto_text.configure(state=tk.DISABLED)
+            self.auto_text.see(tk.END)
+        if kind == "project":
+            self.refresh_projects()
+        elif kind == "needs_user":
+            messagebox.showwarning("사용자 확인 필요", needs_user_message(data))
+        elif kind == "finished":
+            self.idle_text = lines[1].strip() if len(lines) > 1 else "자동 흐름 끝"  # 다음 실행 전까지 보인다
+            self.status_var.set(self.idle_text)
+            if run_finished_is_alert(data) and data["status"] == "failed":
+                messagebox.showwarning("전체 작업", "\n".join(lines).strip())
+        elif kind in ("merge", "task_status") and data["task_id"] == self.shown_task:
+            self.show_diff(self.shown_task)
+        return kind in ("plan", "task_status", "merge", "finished")
+
     # ---------- 버튼 ----------
+
+    def on_auto(self):
+        if self.auto_thread and self.auto_thread.is_alive():
+            messagebox.showinfo("관리 AI로 실행", "이미 전체 작업을 처리하고 있습니다. 끝난 뒤 다시 실행하세요.")
+            return
+        goal = self.goal_var.get().strip()
+        if not goal:
+            messagebox.showwarning("관리 AI로 실행", "전체 작업 내용을 입력하세요.")
+            return
+        try:
+            parallel = parse_parallel(self.parallel.get())
+        except ValueError as e:
+            messagebox.showwarning("관리 AI로 실행", str(e))
+            return
+        project = self.selected_project()
+        key = project["name"] if project else filedialog.askdirectory(title="프로젝트 폴더 선택", mustexist=True)
+        if not key:
+            return
+        self.auto_stop = threading.Event()
+        self.notebook.select(self.auto_text.master.master)  # '전체 작업' 탭으로
+        self._set_text(self.auto_text, [(f"전체 작업: {goal}\n", None)])
+        on_event = lambda k, d: self.events.put(("pipeline", k, d))  # noqa: E731
+        manager, worker, stop = self.manager_var.get(), self.worker_var.get(), self.auto_stop
+
+        def work():
+            try:
+                pipeline.run_goal(self.db, key, goal, manager=manager, worker_agent=worker,
+                                  parallel=parallel, on_event=on_event, stop=stop)
+            except Exception as e:
+                if type(e).__name__ == "ManagerError":
+                    raise ActionError(f"관리 AI 오류: {e}") from e
+                raise
+        self.auto_thread = self._background(work)
+        self.status_var.set("관리 AI 실행 시작")
+
+    def on_auto_stop(self):
+        if self.auto_thread and self.auto_thread.is_alive():
+            self.auto_stop.set()
+            self.status_var.set("중단하는 중...")
 
     def on_add_project(self):
         path = filedialog.askdirectory(title="프로젝트 폴더 선택", mustexist=True)
         if not path:
             return
         name = simpledialog.askstring("프로젝트 추가", "프로젝트 이름:",
-                                      initialvalue=path.rstrip("/").split("/")[-1], parent=self.root)
+                                      initialvalue=default_project_name(path), parent=self.root)
         if not name:
             return
-        allow_init = False
-        if gitops.repo_root(path) is None or not gitops.has_commit(path):
-            allow_init = messagebox.askyesno(
-                "Git 저장소 만들기",
-                f"{path}\n\n이 폴더는 Git 저장소가 아니거나 커밋이 없습니다.\n"
-                "git init 과 첫 커밋을 만들까요?\n(.gitignore 가 없으면 기본값으로 만듭니다)")
-            if not allow_init:
-                return
-        try:
-            p = add_project(self.db, name.strip(), path, allow_init=allow_init)
+        try:  # Git 저장소가 아니면 자동으로 git init 과 첫 커밋을 만든다
+            p = add_project(self.db, name.strip(), path)
         except USER_ERRORS as e:
             messagebox.showerror("프로젝트 추가 실패", str(e))
             return
         self.refresh_projects(select_id=p["id"])
+        if p["created_repo"]:
+            messagebox.showinfo("프로젝트 추가", f"{REPO_CREATED_MSG}.\n{p['path']}")
 
     def on_add_task(self):
         project = self.selected_project()
@@ -340,8 +419,13 @@ class App:
         if self.run_thread and self.run_thread.is_alive():
             messagebox.showinfo("실행", "이미 실행 중입니다. 새로 추가한 작업은 자동으로 이어서 실행됩니다.")
             return
+        try:
+            parallel = parse_parallel(self.parallel.get())
+        except ValueError as e:
+            messagebox.showwarning("실행", str(e))
+            return
         project = self.selected_project()
-        scheduler = Scheduler(self.db, parallel=self.parallel.get(),
+        scheduler = Scheduler(self.db, parallel=parallel,
                               on_event=lambda k, t, d: self.events.put((k, t, d)))
         self.run_thread = self._background(scheduler.run_queued, project["id"] if project else None)
         self.status_var.set("실행 시작")
@@ -361,19 +445,19 @@ class App:
         if tid is None:
             return
         task = self.db.get_task(tid)
-        if task["status"] != "done":
-            messagebox.showwarning("병합", f"{josa(task_label(tid), '은', '는')} 완료 상태가 아닙니다.")
+        if task is None:  # 그 사이 다른 곳에서 지워졌다
+            self.refresh_tasks()
+            return
+        reason = merge_block_reason(task)
+        if reason:
+            messagebox.showwarning("병합", reason)
             return
         try:
             files, _ = task_changes(self.db, tid)
         except USER_ERRORS as e:
             messagebox.showerror("병합", str(e))
             return
-        listing = "\n".join(f"  {f}" for f in files[:15]) or "  (변경 없음)"
-        if len(files) > 15:
-            listing += f"\n  ... 외 {len(files) - 15}개"
-        if not messagebox.askyesno("병합 승인", f"{task_label(tid)} {task['title']}\n\n변경 파일:\n{listing}\n\n"
-                                   "원본 저장소에 병합할까요?"):
+        if not messagebox.askyesno("병합 승인", merge_confirm_message(task, files)):
             return
 
         def work():
@@ -392,18 +476,19 @@ class App:
         self._background(lambda: self.events.put(("overlap", None, check_project(self.db, project))))
 
     def _show_overlap(self, result):
-        s = result["summary"]
-        chunks = [(f"검사한 작업: {', '.join(result['tasks']) or '없음'}\n"
-                   f"변경 파일 {s['files']}개, 겹치는 파일 {s['conflicts']}개\n\n", None)]
-        if not result["warnings"]:
-            chunks.append(("겹치는 파일이 없습니다. 어떤 순서로 병합해도 됩니다.\n", None))
-        for w in result["warnings"]:
-            chunks.append(("⚠ " + w + "\n", "warn"))
-        self._set_text(self.overlap_text, chunks)
+        self._set_text(self.overlap_text, overlap_chunks(result))
 
     def on_close(self):
         running = self.db.list_tasks(status="running")
-        if running and self.run_thread and self.run_thread.is_alive():
+        auto_busy = self.auto_thread is not None and self.auto_thread.is_alive()
+        if auto_busy:
+            if not messagebox.askyesno("종료", "관리 AI 자동 흐름이 진행 중입니다. 중단하고 종료할까요?\n"
+                                       "(실행 중인 하위 작업은 취소되고, 남은 작업은 병합하지 않습니다)"):
+                return
+            self.auto_stop.set()
+            self.auto_thread.join(pipeline.STOP_WAIT + 5)
+            running = self.db.list_tasks(status="running")
+        if close_needs_confirm(len(running), self.run_thread is not None and self.run_thread.is_alive()):
             if not messagebox.askyesno("종료", f"실행 중인 작업 {len(running)}개를 취소하고 종료할까요?"):
                 return
             for t in running:
@@ -463,15 +548,12 @@ class TaskDialog(tk.Toplevel):
         self.grab_set()
 
     def submit(self):
-        title = self.title_var.get().strip()
-        text = self.input_text.get("1.0", tk.END).strip()
-        if not title or not text:
-            messagebox.showwarning("작업 추가", "제목과 프롬프트/명령을 입력하세요.", parent=self)
-            return
         try:
-            timeout = float(self.timeout_var.get())
-        except ValueError:
-            messagebox.showwarning("작업 추가", "시간 제한은 숫자로 입력하세요.", parent=self)
+            title, text, timeout = parse_task_form(self.title_var.get(),
+                                                   self.input_text.get("1.0", tk.END),
+                                                   self.timeout_var.get())
+        except ValueError as e:
+            messagebox.showwarning("작업 추가", str(e), parent=self)
             return
         if self.on_ok(self.project, title, self.agent_var.get(), text, timeout):
             self.destroy()

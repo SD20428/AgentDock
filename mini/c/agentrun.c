@@ -8,7 +8,8 @@
  *  2. 자식을 새 프로세스 그룹(setpgid)에 넣어, 손자 프로세스까지 한 번에 신호를 보낼 수 있게 한다.
  *  3. 자식의 stdout/stderr 를 pipe 로 받고 poll 로 동시에 읽어 줄 단위로 처리한다.
  *  4. 모든 일을 JSON Lines(한 줄에 이벤트 하나)로 표준 출력(과 --log 파일)에 쓴다.
- *  5. 시간 초과 또는 SIGINT/SIGTERM 을 받으면 그룹에 SIGTERM, 3초 뒤 SIGKILL 을 보낸다.
+ *  5. 시간 초과면 그룹에 SIGTERM, agentrun 이 SIGINT/SIGTERM 을 받으면 그 신호를 그룹에 그대로
+ *     전달한다. 어느 쪽이든 3초 뒤에도 살아 있으면 SIGKILL 을 보낸다.
  *
  * 종료 코드: 자식의 종료 코드 그대로. 시간 초과 124, 실행 실패 127,
  *           자식이 신호로 끝났으면 128 + 신호 번호.
@@ -29,7 +30,9 @@
 
 #include "json_out.h"
 
-#define MAX_LINE (64 * 1024)  /* 한 줄 최대 길이 */
+#define MAX_LINE (64 * 1024)  /* 한 줄 최대 길이(이보다 "길면" 자른다) */
+/* 줄 버퍼 크기: MAX_LINE 바이트 + 넘침을 알아챌 1바이트 + CRLF 의 '\r' 1바이트 */
+#define LINE_BUF (MAX_LINE + 2)
 #define KILL_GRACE 3.0        /* SIGTERM 후 SIGKILL 까지 기다리는 시간(초) */
 #define LEFTOVER_WAIT 0.5     /* 자식이 끝난 뒤 남은 출력을 기다리는 시간(초) */
 
@@ -89,7 +92,8 @@ typedef struct {
 
 static void emit_line(stream_t *st, size_t len, int truncated)
 {
-    if (len > 0 && st->buf[len - 1] == '\r') /* CRLF 의 \r 은 뗀다 */
+    /* CRLF 의 \r 은 뗀다. 잘린 조각의 끝은 줄 끝이 아니므로 그대로 둔다. */
+    if (!truncated && len > 0 && st->buf[len - 1] == '\r')
         len--;
     jbuf_printf(&g_ev, "{\"type\":\"out\",\"stream\":\"%s\",\"ts\":%.3f,\"line\":",
                 st->name, now_wall());
@@ -129,8 +133,11 @@ static void feed(stream_t *st, const char *data, size_t n)
             st->discarding = 0;
         } else if (!st->discarding) {
             st->buf[st->len++] = c;
-            if (st->len == MAX_LINE) {
-                emit_line(st, utf8_safe_cut(st->buf, st->len), 1);
+            /* MAX_LINE 을 넘었다. 단, 정확히 MAX_LINE 바이트 + '\r' 이면 다음이 '\n'(CRLF)일 수
+             * 있으므로 한 바이트 더 본다. 버퍼에는 LINE_BUF 바이트까지만 들어온다. */
+            if (st->len > MAX_LINE &&
+                !(st->len == MAX_LINE + 1 && st->buf[MAX_LINE] == '\r')) {
+                emit_line(st, utf8_safe_cut(st->buf, MAX_LINE), 1);
                 st->len = 0;
                 st->discarding = 1; /* 이 줄의 나머지는 버린다 */
             }
@@ -246,8 +253,11 @@ int main(int argc, char **argv)
         g_log = fopen(log_path, "a");
         if (!g_log) {
             fprintf(stderr, "로그 파일을 열 수 없습니다: %s (%s)\n", log_path, strerror(errno));
+            jbuf_free(&g_ev);
             return 2;
         }
+        /* 실행할 명령에 로그 파일이 열린 채 넘어가지 않게 한다. */
+        fcntl(fileno(g_log), F_SETFD, FD_CLOEXEC);
     }
 
     /* 취소 신호: SA_RESTART 를 쓰지 않아 poll 이 EINTR 로 바로 깨어난다. */
@@ -317,8 +327,8 @@ int main(int argc, char **argv)
     emit();
 
     stream_t streams[2] = {
-        {out_pipe[0], "stdout", malloc(MAX_LINE), 0, 0},
-        {err_pipe[0], "stderr", malloc(MAX_LINE), 0, 0},
+        {out_pipe[0], "stdout", malloc(LINE_BUF), 0, 0},
+        {err_pipe[0], "stderr", malloc(LINE_BUF), 0, 0},
     };
     if (!streams[0].buf || !streams[1].buf) {
         fputs("메모리가 부족합니다\n", stderr);
@@ -336,10 +346,10 @@ int main(int argc, char **argv)
     while (streams[0].fd >= 0 || streams[1].fd >= 0 || !child_done) {
         double t = now_mono();
 
-        /* 1) 취소 신호를 받았다 → 그룹에 전달 */
+        /* 1) 취소 신호를 받았다 → 받은 신호(SIGINT/SIGTERM)를 그룹에 그대로 전달 */
         if (g_stop_signal && !cancelled) {
             cancelled = 1;
-            signal_group(pid, SIGTERM);
+            signal_group(pid, (int)g_stop_signal);
             kill_at = t + KILL_GRACE;
         }
         /* 2) 시간 초과 */

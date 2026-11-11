@@ -82,10 +82,17 @@ def _unstage(path, files):
 
 # ---------- 프로젝트 등록 ----------
 
-def prepare_project(path, allow_init=False) -> str:
-    """프로젝트 폴더를 확인하고 기준 브랜치 이름을 돌려준다.
+def prepare_project(path, allow_init=True) -> str:
+    """프로젝트 폴더를 확인하고 기준 브랜치 이름을 돌려준다(ensure_repo 의 간단한 형태)."""
+    return ensure_repo(path, allow_init=allow_init)[0]
 
-    Git 저장소가 아니면 allow_init 일 때만 git init -b main 과 첫 커밋을 만든다.
+
+def ensure_repo(path, allow_init=True):
+    """프로젝트 폴더를 Git 저장소로 준비한다. (기준 브랜치, 새로 만들었는지)를 돌려준다.
+
+    기본은 자동: Git 저장소가 아니면 git init -b main, 커밋이 없으면 현재 상태로 첫 커밋을 만든다.
+    allow_init=False(CLI --no-init)이면 자동으로 만들지 않고 거부한다.
+    다른 저장소의 하위 폴더이거나 비밀 정보일 수 있는 파일이 있으면 언제나 거부한다.
     """
     path = Path(path).resolve()
     if not path.is_dir():
@@ -95,17 +102,20 @@ def prepare_project(path, allow_init=False) -> str:
     if root is not None and root != path:
         raise GitError(f"이 폴더는 다른 Git 저장소({root})의 하위 폴더입니다. 저장소 최상위 폴더를 등록하세요.")
 
+    created = False
     if root is None:
         if not allow_init:
-            raise GitError("Git 저장소가 아닙니다. 새 저장소를 만들려면 --init 을 붙이세요.")
+            raise GitError("Git 저장소가 아닙니다. 자동으로 만들려면 --no-init 을 빼고 다시 실행하세요.")
         git(["init", "-q", "-b", "main"], path)
+        created = True
 
     if not has_commit(path):
         if not allow_init:
-            raise GitError("커밋이 하나도 없는 저장소입니다. 첫 커밋을 만들려면 --init 을 붙이세요.")
-        make_initial_commit(path)
+            raise GitError("커밋이 하나도 없는 저장소입니다. 첫 커밋을 자동으로 만들려면 --no-init 을 빼세요.")
+        make_initial_commit(path)  # 비밀 파일이 있으면 GitError (staging 은 되돌려 둔다)
+        created = True
 
-    return current_branch(path)
+    return current_branch(path), created
 
 
 def make_initial_commit(path):
@@ -209,6 +219,132 @@ def merge_branch(project_path, base_branch, branch, message):
     if conflicts:
         raise MergeConflict(conflicts)
     raise GitError("병합 실패: " + (proc.stderr or proc.stdout).strip())
+
+
+def has_conflict_markers(text) -> bool:
+    """줄 맨 앞에 충돌 표시(<<<<<<< 또는 >>>>>>>)가 있는지.
+
+    '=======' 한 줄은 마크다운 제목 밑줄 등으로도 쓰이므로 이것만으로는 충돌로 보지 않는다.
+    """
+    return any(line.startswith(("<<<<<<<", ">>>>>>>")) for line in text.splitlines())
+
+
+def unmerged_stages(project_path):
+    """충돌 파일별로 있는 stage 번호 집합. {경로: {1, 2, 3}}  (1=공통 조상, 2=ours, 3=theirs)"""
+    out = git(["ls-files", "-u", "-z"], project_path).stdout
+    stages = {}
+    for entry in out.split("\0"):
+        if not entry:
+            continue
+        info, path = entry.split("\t", 1)
+        stages.setdefault(path, set()).add(int(info.split()[2]))
+    return stages
+
+
+def _read_text_conflict(project_path, rel, stages):
+    """resolver 에 넘길 수 있는 '내용 충돌'이면 파일 내용, 아니면 None.
+
+    삭제·수정 충돌, 이름 바꾸기 충돌(어느 한쪽 stage 가 없음), 바이너리, 충돌 표시가 없는 파일은 제외한다.
+    """
+    if not {2, 3} <= stages:
+        return None
+    target = Path(project_path) / rel
+    if not target.is_file() or target.is_symlink():
+        return None
+    data = target.read_bytes()
+    if b"\0" in data:
+        return None
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    return text if has_conflict_markers(text) else None
+
+
+def merge_with_resolver(project_path, base_branch, branch, message, resolver) -> dict:
+    """branch 를 --no-ff 로 병합하되, 충돌이 나면 resolver 로 파일별 해결을 시도한다.
+
+    resolver(path, text) -> str | None : 충돌 표시가 든 파일 내용을 받아 해결한 전체 내용(불가면 None)
+    반환 {"merged": bool, "resolved_files": [...], "unresolved_files": [...]}
+
+    원본 저장소는 끝나면 언제나 '병합 전 상태' 또는 '정상 병합 커밋 상태' 둘 중 하나다.
+    하나라도 해결하지 못하면(또는 resolver 가 예외를 내면) git merge --abort 로 완전히 되돌린다.
+    """
+    if current_branch(project_path) != base_branch:
+        raise GitError(f"원본 저장소가 기준 브랜치({base_branch})에 있지 않습니다. "
+                       f"먼저 git switch {base_branch} 를 실행하세요.")
+    if not is_clean(project_path):
+        raise GitError("원본 저장소에 커밋하지 않은 변경이 있어 병합하지 않습니다. 먼저 커밋하거나 정리하세요.")
+
+    result = {"merged": False, "resolved_files": [], "unresolved_files": []}
+    proc = git(["merge", "--no-ff", "--no-commit", "-m", message, branch], project_path,
+               check=False, identity=True)
+    merging = git(["rev-parse", "-q", "--verify", "MERGE_HEAD"], project_path, check=False).returncode == 0
+    if not merging:
+        if proc.returncode == 0:  # 이미 최신(병합할 것이 없음)
+            result["merged"] = True
+            return result
+        raise GitError("병합 실패: " + (proc.stderr or proc.stdout).strip())
+
+    try:
+        stages = unmerged_stages(project_path)
+        resolved = {}
+        for rel in sorted(stages):
+            text = _read_text_conflict(project_path, rel, stages[rel])
+            new = resolver(rel, text) if text is not None else None
+            if not isinstance(new, str) or has_conflict_markers(new):
+                result["unresolved_files"].append(rel)
+            else:
+                resolved[rel] = new
+        if result["unresolved_files"]:
+            git(["merge", "--abort"], project_path)
+            return result
+
+        for rel, new in resolved.items():
+            (Path(project_path) / rel).write_bytes(new.encode("utf-8"))
+        if resolved:
+            git(["add", "--", *resolved], project_path)
+            message += "\n\n관리 AI가 충돌 해결: " + ", ".join(resolved)
+        git(["commit", "-q", "--no-verify", "-m", message], project_path, identity=True)
+    except BaseException:
+        # 어떤 실패에도 원본을 병합 전 상태로 되돌린다(Ctrl+C 포함)
+        if git(["rev-parse", "-q", "--verify", "MERGE_HEAD"], project_path, check=False).returncode == 0:
+            git(["merge", "--abort"], project_path, check=False)
+        raise
+    result["merged"] = True
+    result["resolved_files"] = list(resolved)
+    return result
+
+
+# ---------- 정리 ----------
+
+def branch_exists(project_path, branch) -> bool:
+    return git(["rev-parse", "-q", "--verify", f"refs/heads/{branch}"], project_path,
+               check=False).returncode == 0
+
+
+def delete_branch(project_path, branch):
+    """병합된 브랜치만 지운다(git branch -d, 안전 삭제). 병합 안 된 브랜치면 GitError."""
+    if branch and branch_exists(project_path, branch):
+        git(["branch", "-d", branch], project_path)
+
+
+def cleanup_task(project_path, wt, branch, merged: bool) -> str:
+    """사용이 끝난 작업을 정리하고 무엇을 했는지 한 문장으로 돌려준다.
+
+    merged=True : worktree 와 브랜치를 모두 지운다(worktree remove 는 force 없이, branch -d 는 안전 삭제).
+    merged=False: worktree 만 지우고 브랜치는 남긴다(거부·충돌·실패 — 사용자가 직접 볼 수 있게).
+    """
+    if wt:
+        remove_worktree(project_path, wt)
+        try:  # 마지막 worktree 였으면 비어 있는 <프로젝트>.worktrees 폴더도 지운다(비어 있을 때만 지워짐)
+            Path(wt).parent.rmdir()
+        except OSError:
+            pass
+    if merged:
+        delete_branch(project_path, branch)
+        return "worktree 와 브랜치를 정리했습니다."
+    return f"worktree 를 정리했습니다(브랜치 {branch} 는 남김)." if branch else "worktree 를 정리했습니다."
 
 
 def head_commit(path) -> str:

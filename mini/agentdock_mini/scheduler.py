@@ -42,8 +42,12 @@ class Scheduler:
             fixed.append(t["id"])
         return fixed
 
-    def run_queued(self, project_id=None):
-        """대기 중인 작업을 모두 실행하고 끝날 때까지 기다린다(실행 중 추가된 작업도 이어서 실행)."""
+    def run_queued(self, project_id=None, run_id=None):
+        """대기 중인 작업을 모두 실행하고 끝날 때까지 기다린다(실행 중 추가된 작업도 이어서 실행).
+
+        run_id=None 이면 단독 작업(task add 로 만든 것)만, 숫자면 그 전체 작업(run)의 하위 작업만 실행한다.
+        관리 AI 흐름(pipeline)의 하위 작업은 병합까지 그 흐름이 맡으므로 일반 run 이 가져가지 않는다.
+        """
         require_binary("agentrun")  # C 실행기가 없으면 아예 시작하지 않는다
         self.recover_stale()
         active = {}
@@ -53,7 +57,7 @@ class Scheduler:
                     for tid, th in list(active.items()):
                         if not th.is_alive():
                             del active[tid]
-                    queued = self.db.list_tasks(project_id, status="queued")
+                    queued = self.db.list_tasks(project_id, status="queued", run_id=run_id)
                     for t in queued:
                         if len(active) >= self.parallel:
                             break
@@ -177,7 +181,7 @@ class Scheduler:
         try:
             self._commit(task_id, wt, f"mini: {task['title']} (취소됨)")
             with self._git_lock:
-                gitops.remove_worktree(project["path"], wt)
+                gitops.cleanup_task(project["path"], wt, task["branch"], merged=False)
             self._log(task_id, "system", "취소됨: worktree 를 정리했습니다(브랜치는 남김)")
         except gitops.GitError as e:
             self._log(task_id, "system", f"취소됨: worktree 정리 실패 — {e}")

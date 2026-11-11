@@ -4,7 +4,7 @@ set -e
 cd "$(dirname "$0")/../.."
 
 if ! command -v valgrind >/dev/null 2>&1; then
-    echo "valgrind 가 없어 누수 검사를 건너뜁니다 (설치: sudo apt install valgrind)"
+    echo "valgrind 가 없어 누수 검사를 건너뜁니다 (설치: sudo apt install valgrind, 대체: make sanitize)"
     exit 0
 fi
 

@@ -1,6 +1,10 @@
 """agentrun / overlap 통합 테스트 (make test 에서 실행).
 
 C 프로그램을 실제로 실행해 JSON Lines 출력과 종료 코드를 확인한다.
+
+환경 변수
+  AGENTRUN_BIN_DIR   검사할 바이너리 폴더 (기본: mini/bin). make sanitize 는 bin/san 을 넘긴다.
+  AGENTRUN_SANITIZE  1 이면 C 프로그램 stderr 에 ASan/UBSan/LSan 보고가 있을 때 실패로 본다.
 """
 import json
 import os
@@ -13,14 +17,32 @@ import unittest
 from pathlib import Path
 
 MINI = Path(__file__).resolve().parents[2]
-AGENTRUN = MINI / "bin" / "agentrun"
-OVERLAP = MINI / "bin" / "overlap"
+BIN_DIR = Path(os.environ.get("AGENTRUN_BIN_DIR") or (MINI / "bin"))
+if not BIN_DIR.is_absolute():
+    BIN_DIR = MINI / BIN_DIR
+AGENTRUN = BIN_DIR / "agentrun"
+OVERLAP = BIN_DIR / "overlap"
+SANITIZE = os.environ.get("AGENTRUN_SANITIZE") == "1"
+
+SANITIZER_MARKERS = (b"ERROR: AddressSanitizer", b"ERROR: LeakSanitizer",
+                     b"runtime error:", b"SUMMARY: UndefinedBehaviorSanitizer")
 
 
-def run_agentrun(*args, timeout=30):
-    proc = subprocess.run([str(AGENTRUN), *args], capture_output=True, timeout=timeout)
-    events = [json.loads(line) for line in proc.stdout.decode("utf-8").splitlines()]
-    return proc.returncode, events
+def check_sanitizer(stderr):
+    """sanitize 빌드에서 ASan/UBSan/LSan 보고가 있으면 AssertionError."""
+    if SANITIZE and stderr and any(m in stderr for m in SANITIZER_MARKERS):
+        raise AssertionError("sanitizer 보고:\n" + stderr.decode("utf-8", "replace"))
+
+
+def parse_events(data):
+    return [json.loads(line) for line in data.decode("utf-8").splitlines()]
+
+
+def run_agentrun(*args, timeout=30, input=None):
+    proc = subprocess.run([str(AGENTRUN), *args], capture_output=True, timeout=timeout,
+                          input=input)
+    check_sanitizer(proc.stderr)
+    return proc.returncode, parse_events(proc.stdout)
 
 
 def out_lines(events, stream=None):
@@ -108,14 +130,15 @@ class AgentrunTest(unittest.TestCase):
         marker = "agentdock-cancel-test-%d" % os.getpid()
         script = f"sleep 60 & exec -a {marker} sleep 60"
         with subprocess.Popen([str(AGENTRUN), "--", "bash", "-c", script],
-                              stdout=subprocess.PIPE) as proc:
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
             first = json.loads(proc.stdout.readline())
             self.assertEqual(first["type"], "start")
             pgid = first["pid"]
             time.sleep(0.3)
             proc.send_signal(signal.SIGTERM)
-            rest = [json.loads(l) for l in proc.stdout.read().decode().splitlines()]
-            proc.wait(timeout=10)
+            out, err = proc.communicate(timeout=10)
+            rest = parse_events(out)
+        check_sanitizer(err)
         self.assertTrue(rest[-1].get("cancelled"))
         time.sleep(0.2)
         with self.assertRaises(ProcessLookupError):
@@ -127,6 +150,7 @@ class OverlapTest(unittest.TestCase):
     def run_overlap(self, text):
         proc = subprocess.run([str(OVERLAP)], input=text.encode("utf-8"),
                               capture_output=True, timeout=30)
+        check_sanitizer(proc.stderr)
         self.assertEqual(proc.returncode, 0)
         return [json.loads(l) for l in proc.stdout.decode("utf-8").splitlines()]
 

@@ -1,6 +1,10 @@
 """CLI 진입점:  python -m agentdock_mini <명령> ...
 
-    project add <이름> <경로> [--init]
+    auto <프로젝트|경로> "<전체 작업>" [--manager mock|claude|codex] [--agent mock|claude|codex]
+         [--parallel 2] [--max-tasks 5] [--timeout 600]
+    runs [<프로젝트>]
+    run-show <runID>
+    project add <이름> <경로> [--no-init]
     project list
     task add <프로젝트> "<제목>" --agent mock|shell|claude|codex --input "<프롬프트 또는 명령>" [--timeout 초]
     task list [<프로젝트>]
@@ -20,8 +24,11 @@ import unicodedata
 from datetime import datetime
 
 from . import gitops
-from .actions import ActionError, add_project, merge_task, task_changes
-from .db import AGENTS, DEFAULT_TIMEOUT, STATUS_LABELS, Database, parse_task_id, task_label
+from . import pipeline
+from .actions import REPO_CREATED_MSG, ActionError, add_project, merge_task, task_changes
+from .db import (AGENTS, DEFAULT_TIMEOUT, RUN_STATUS_LABELS, STATUS_LABELS, Database, parse_task_id,
+                 task_label)
+from .gui_logic import pipeline_event_lines
 from .overlap import check_project
 from .runner import RunnerError
 from .scheduler import Scheduler, cancel_task
@@ -53,7 +60,9 @@ def fmt_time(ts):
 # ---------- 명령 ----------
 
 def cmd_project_add(db, a):
-    p = add_project(db, a.name, a.path, allow_init=a.init)
+    p = add_project(db, a.name, a.path, allow_init=not a.no_init)
+    if p["created_repo"]:
+        print(REPO_CREATED_MSG)
     print(f"프로젝트를 등록했습니다: {p['name']} ({p['path']}, 기준 브랜치 {p['base_branch']})")
 
 
@@ -98,7 +107,7 @@ def cmd_run(db, a):
     sched = Scheduler(db, parallel=a.parallel, on_event=on_event)
     for tid in sched.recover_stale():
         print(f"{task_label(tid)}: 이전 실행이 비정상 종료돼 '실패'로 정리했습니다.")
-    queued = db.list_tasks(project_id, status="queued")
+    queued = db.list_tasks(project_id, status="queued", run_id=None)
     if not queued:
         print("대기 중인 작업이 없습니다.")
         return
@@ -110,7 +119,8 @@ def cmd_run(db, a):
             worker.join(0.2)
     except KeyboardInterrupt:
         print("\n취소합니다...", flush=True)
-        for t in db.list_tasks(project_id, status="queued") + db.list_tasks(project_id, status="running"):
+        for t in (db.list_tasks(project_id, status="queued", run_id=None)
+                  + db.list_tasks(project_id, status="running", run_id=None)):
             try:
                 cancel_task(db, t["id"])
             except ValueError:
@@ -178,6 +188,61 @@ def cmd_cancel(db, a):
     print(cancel_task(db, parse_task_id(a.task)))
 
 
+def cmd_auto(db, a):
+    out_lock = threading.Lock()
+
+    def on_event(kind, data):
+        with out_lock:
+            for line in pipeline_event_lines(kind, data):
+                print(line, file=sys.stderr if kind == "needs_user" else sys.stdout, flush=True)
+
+    try:
+        run_id = pipeline.run_goal(db, a.project, a.goal, manager=a.manager, worker_agent=a.agent,
+                                   parallel=a.parallel, max_tasks=a.max_tasks, timeout=a.timeout,
+                                   on_event=on_event)
+    except pipeline.RunStopped as e:
+        print(f"\n{e}", file=sys.stderr)
+        return 130
+    except Exception as e:
+        if type(e).__name__ == "ManagerError":
+            raise ActionError(f"관리 AI 오류: {e}") from e
+        raise
+    return 0 if db.get_run(run_id)["status"] == "done" else 2
+
+
+def cmd_runs(db, a):
+    project_id = need_project(db, a.project)["id"] if a.project else None
+    names = {p["id"]: p["name"] for p in db.list_projects()}
+    rows = [[r["id"], names.get(r["project_id"], "?"), RUN_STATUS_LABELS.get(r["status"], r["status"]),
+             fmt_time(r["created_at"]), r["goal"], r["note"] or ""] for r in db.list_runs(project_id)]
+    if not rows:
+        print("전체 작업이 없습니다. auto 로 시작하세요.")
+        return
+    print_table(["run", "프로젝트", "상태", "시작", "전체 작업", "결과"], rows)
+
+
+def cmd_run_show(db, a):
+    text = str(a.run).lower().lstrip("r")
+    if not text.isdigit() or db.get_run(int(text)) is None:
+        raise ActionError(f"전체 작업(run)이 없습니다: {a.run} (runs 로 확인하세요)")
+    run = db.get_run(int(text))
+    project = db.get_project(run["project_id"])
+    print(f"run {run['id']}  [{RUN_STATUS_LABELS.get(run['status'], run['status'])}]  "
+          f"프로젝트 {project['name']}  관리 AI {run['manager']}")
+    print(f"전체 작업: {run['goal']}")
+    if run["note"]:
+        print(f"결과: {run['note']}")
+    tasks = db.list_tasks(run_id=run["id"])
+    if not tasks:
+        print("하위 작업이 없습니다.")
+        return
+    print()
+    print_table(["순서", "ID", "상태", "제목", "브랜치", "검토", "병합·충돌"],
+                [[t["merge_order"] or "-", task_label(t["id"]), STATUS_LABELS.get(t["status"], t["status"]),
+                  t["title"], t["branch"] or "-", t["review_note"] or "-",
+                  t["merge_note"] or t["reason"] or "-"] for t in tasks])
+
+
 def cmd_gui(db, a):
     try:
         from .gui import main as gui_main
@@ -194,11 +259,30 @@ def build_parser():
                                 description="AgentDock Mini — AI 에이전트 작업을 worktree 로 나눠 동시에 실행합니다.")
     sub = p.add_subparsers(dest="command", required=True)
 
+    x = sub.add_parser("auto", help="전체 작업을 관리 AI 로 나눠 실행·검토·병합·정리까지 자동으로")
+    x.add_argument("project", help="등록된 프로젝트 이름, 또는 폴더 경로(자동 등록·저장소 준비)")
+    x.add_argument("goal", help="전체 작업 내용")
+    x.add_argument("--manager", choices=pipeline.MANAGER_CHOICES, default="mock", help="관리 AI(기본 mock)")
+    x.add_argument("--agent", choices=pipeline.WORKER_CHOICES, default="mock", help="작업 AI(기본 mock)")
+    x.add_argument("--parallel", type=int, default=2, help="동시 실행 한도(기본 2)")
+    x.add_argument("--max-tasks", type=int, default=5, help="하위 작업 최대 개수(기본 5)")
+    x.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="하위 작업 시간 제한(초, 기본 600)")
+    x.set_defaults(func=cmd_auto)
+
+    x = sub.add_parser("runs", help="전체 작업 목록")
+    x.add_argument("project", nargs="?")
+    x.set_defaults(func=cmd_runs)
+    x = sub.add_parser("run-show", help="전체 작업의 하위 작업·검토·병합 결과")
+    x.add_argument("run")
+    x.set_defaults(func=cmd_run_show)
+
     proj = sub.add_parser("project", help="프로젝트 관리").add_subparsers(dest="sub", required=True)
     x = proj.add_parser("add", help="프로젝트 등록")
     x.add_argument("name")
     x.add_argument("path")
-    x.add_argument("--init", action="store_true", help="Git 저장소가 아니면 git init 과 첫 커밋을 만든다")
+    x.add_argument("--init", action="store_true", help="(예전 옵션, 지금은 기본 동작이라 무시됨)")
+    x.add_argument("--no-init", action="store_true",
+                   help="Git 저장소가 아니면 자동으로 만들지 않고 거부한다(기본은 git init 과 첫 커밋을 자동으로)")
     x.set_defaults(func=cmd_project_add)
     proj.add_parser("list", help="프로젝트 목록").set_defaults(func=cmd_project_list)
 
