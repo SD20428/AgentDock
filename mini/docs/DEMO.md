@@ -3,7 +3,7 @@
 흐름: **`auto` 명령 한 번으로 6단계** — 저장소 자동 준비 → 관리 AI 작업 분할 → 하위 작업 병렬 실행 → 관리 AI 검토 → 순서대로 병합(충돌 자동 해결) → worktree·브랜치 정리.
 이어서 관리 AI가 **해결할 수 없는 충돌**이 나면 사용자에게 알리고 원본을 지키는 장면을 보여 줍니다.
 
-`claude`/`codex`가 없어도 `mock` 관리 AI와 `mock` 작업 AI로 전부 시연할 수 있습니다(기본값).
+`claude`/`codex`가 없어도 `mock` 관리 AI와 `mock` 작업 AI로 전부 시연할 수 있습니다. 기본값은 실제 AI(설치된 claude, 없으면 codex)이므로 시연 명령에는 `--manager mock --agent mock`을 붙입니다.
 아래 명령은 모두 `mini` 폴더에서 실행합니다. 출력의 PID·커밋 해시·시각은 매번 다르고,
 동시에 실행되므로 `[t1]`·`[t2]`·`[t3]` 줄의 순서도 매번 조금씩 다릅니다.
 
@@ -24,7 +24,7 @@ mkdir -p /tmp/demo-shop && printf "print('쇼핑몰')\n" > /tmp/demo-shop/app.py
 ## 1~6. 전체 작업 한 번에 (2분)
 
 ```bash
-python3 -m agentdock_mini auto /tmp/demo-shop "app.py 에 로그인 추가, app.py 에 결제 추가, README.md 작성" --parallel 3
+python3 -m agentdock_mini auto /tmp/demo-shop "app.py 에 로그인 추가, app.py 에 결제 추가, README.md 작성" --parallel 3 --manager mock --agent mock
 ```
 
 출력을 위에서부터 단계별로 짚습니다(종료 코드 0).
@@ -115,7 +115,7 @@ python3 -m agentdock_mini run-show 1
 이번에는 등록된 프로젝트 이름(`demo-shop`)으로 실행합니다. 입력의 `해결불가`는 mock 관리 AI가 일부러 해결을 포기하게 하는 시연용 표시입니다.
 
 ```bash
-python3 -m agentdock_mini auto demo-shop "app.py 에 회원가입 추가, app.py 에 쿠폰 추가 해결불가"
+python3 -m agentdock_mini auto demo-shop "app.py 에 회원가입 추가, app.py 에 쿠폰 추가 해결불가" --manager mock --agent mock
 echo $?
 ```
 
@@ -155,7 +155,7 @@ python3 -m agentdock_mini runs            # run 1 완료, run 2 사용자 확인
 ## 8. (시간이 남으면) 중단
 
 ```bash
-AGENTDOCK_MOCK_DELAY=30 python3 -m agentdock_mini auto demo-shop "a.txt 작성, b.txt 작성"
+AGENTDOCK_MOCK_DELAY=30 python3 -m agentdock_mini auto demo-shop "a.txt 작성, b.txt 작성" --manager mock --agent mock
 ```
 `실행 시작` 줄이 두 개 나오면 Ctrl+C. **보여야 할 것**: `[t6] 상태: 취소`, `[t7] 상태: 취소`, `run 3 결과: 실패 (사용자가 중단함)`,
 `run 3을 중단했습니다. 실행 중이던 작업은 취소했고 남은 작업은 병합하지 않았습니다.` (종료 코드 130). 원본 `HEAD`는 그대로입니다.

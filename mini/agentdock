@@ -1,0 +1,33 @@
+#!/bin/sh
+# AgentDock Mini 실행 스크립트 — 앱 아이콘과 터미널이 함께 쓴다.
+#   agentdock                                        앱 화면 열기
+#   agentdock auto . "로그인 기능 추가, README 정리"     지금 폴더의 프로젝트에 실제 AI로 실행
+#   agentdock runs / agentdock run-show 1             결과 보기
+# setup.sh 가 ~/.local/bin/agentdock 과 앱 메뉴 바로가기를 이 파일에 연결한다.
+MINI_DIR=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+export PYTHONPATH="$MINI_DIR${PYTHONPATH:+:$PYTHONPATH}"
+
+if { [ $# -eq 0 ] || [ "$1" = gui ]; } && [ ! -t 0 ] && [ ! -t 1 ]; then
+    # 앱 아이콘으로 열었다(화면 모드이고 터미널이 없음). 이때는 터미널 설정(~/.profile, ~/.bashrc)의
+    # PATH 가 없어 claude·codex 를 못 찾으므로 로그인 셸에서 PATH 를 받아 오고, 출력은 로그 파일에 남긴다.
+    # CLI 명령(auto, runs …)은 파이프로 넘겨도 언제나 화면에 그대로 출력한다.
+    login_path=$(bash -lic 'printf "\n__AGENTDOCK_PATH__%s\n" "$PATH"' 2>/dev/null </dev/null \
+                 | sed -n 's/^__AGENTDOCK_PATH__//p' | tail -n 1)
+    [ -n "$login_path" ] && PATH="$login_path"
+    PATH="$HOME/.local/bin:$PATH"
+    export PATH
+    log_dir="${AGENTDOCK_MINI_HOME:-$HOME/.agentdock-mini}"
+    mkdir -p "$log_dir"
+    exec python3 -m agentdock_mini "$@" >>"$log_dir/app.log" 2>&1
+fi
+if [ $# -eq 0 ]; then
+    # 터미널에서 인자 없이 열면 앱을 터미널과 분리해 띄운다(setsid: 새 세션, trap: SIGHUP 무시).
+    # 그래서 터미널(PowerShell 등)을 닫아도 앱은 계속 열려 있다. 터미널에 붙여 띄우려면 agentdock gui.
+    log_dir="${AGENTDOCK_MINI_HOME:-$HOME/.agentdock-mini}"
+    mkdir -p "$log_dir"
+    trap '' HUP  # 먼저 무시해 두면 자식이 물려받는다(터미널이 바로 닫혀도 새 세션으로 옮기기 전에 죽지 않음)
+    setsid python3 -m agentdock_mini gui </dev/null >>"$log_dir/app.log" 2>&1 &
+    echo "AgentDock Mini 를 열었습니다. 이 터미널을 닫아도 앱은 계속 열려 있습니다. (오류 기록: $log_dir/app.log)"
+    exit 0
+fi
+exec python3 -m agentdock_mini "$@"

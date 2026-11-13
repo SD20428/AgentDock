@@ -4,7 +4,7 @@
  │ 목록     ││ ID 제목 ... 상태 ││                               │
  │ [추가]   ││                 ││                               │
  └──────────┘└─────────────────┘└───────────────────────────────┘
-  전체 작업: [..............]  관리 AI:[mock] 작업 AI:[mock] [관리 AI로 실행] [중단]
+  전체 작업: [..............]  관리 AI:[claude] 작업 AI:[claude] [관리 AI로 실행] [중단]
   [작업 추가] [실행] [취소] [병합]   동시 실행: [2]
 
 화면이 멈추지 않도록 오래 걸리는 일(실행, 병합, 겹침 검사)은 백그라운드 스레드에서 하고,
@@ -26,7 +26,7 @@ from .gui_logic import (FINISHED_STATUSES, STATUS_COLORS, close_needs_confirm, d
                         needs_user_message, overlap_chunks, parse_parallel, parse_task_form,
                         pipeline_event_lines, run_finished_is_alert, status_bar_text, task_row)
 from .overlap import check_project
-from .runner import RunnerError
+from .runner import MINI_DIR, NO_AI_MSG, RunnerError, default_ai, ensure_built
 from .scheduler import Scheduler, cancel_task
 
 POLL_MS = 150           # 큐 확인 주기
@@ -120,8 +120,9 @@ class App:
         ttk.Label(auto, text="전체 작업:").pack(side=tk.LEFT)
         self.goal_var = tk.StringVar()
         ttk.Entry(auto, textvariable=self.goal_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(2, 8))
-        self.manager_var = tk.StringVar(value="mock")
-        self.worker_var = tk.StringVar(value="mock")
+        # 실제 AI(설치된 claude, 없으면 codex)가 기본. 없으면 claude 로 두어 실행 때 설치 안내가 나오게 한다.
+        self.manager_var = tk.StringVar(value=default_ai() or "claude")
+        self.worker_var = tk.StringVar(value=default_ai() or "claude")
         for text, var, values in (("관리 AI:", self.manager_var, pipeline.MANAGER_CHOICES),
                                   ("작업 AI:", self.worker_var, pipeline.WORKER_CHOICES)):
             ttk.Label(auto, text=text).pack(side=tk.LEFT)
@@ -523,7 +524,7 @@ class TaskDialog(tk.Toplevel):
         title_entry.grid(row=0, column=1, sticky=tk.EW, pady=2)
 
         ttk.Label(frm, text="에이전트").grid(row=1, column=0, sticky=tk.W)
-        self.agent_var = tk.StringVar(value="mock")
+        self.agent_var = tk.StringVar(value=default_ai() or "claude")
         ttk.Combobox(frm, textvariable=self.agent_var, values=AGENTS,
                      state="readonly", width=10).grid(row=1, column=1, sticky=tk.W, pady=2)
 
@@ -536,8 +537,8 @@ class TaskDialog(tk.Toplevel):
         ttk.Entry(frm, textvariable=self.timeout_var, width=8).grid(row=3, column=1, sticky=tk.W, pady=2)
 
         ttk.Label(frm, foreground="#6b7280",
-                  text="mock: 프롬프트에 파일 경로(예: app.py)를 쓰면 그 파일을 고칩니다. "
-                       "shell: 명령을 그대로 실행합니다.").grid(row=4, column=0, columnspan=2, sticky=tk.W)
+                  text="claude·codex: 프롬프트대로 AI가 작업 폴더의 파일을 고칩니다. "
+                       "shell: 명령을 그대로 실행합니다. mock: 시연용 가짜 AI.").grid(row=4, column=0, columnspan=2, sticky=tk.W)
 
         btns = ttk.Frame(frm)
         btns.grid(row=5, column=0, columnspan=2, sticky=tk.E, pady=(8, 0))
@@ -561,8 +562,27 @@ class TaskDialog(tk.Toplevel):
 
 def main(db):
     try:
-        root = tk.Tk()
+        root = tk.Tk(className="agentdock-mini")  # 바로가기(StartupWMClass)와 창을 묶는 이름
     except tk.TclError as e:
         raise ActionError(f"창을 열 수 없습니다({e}). WSL 에서는 WSLg(Windows 11) 또는 X 서버가 필요합니다.")
+    _set_icon(root)
+    try:  # 앱 첫 실행: C 실행기가 없으면 직접 빌드한다
+        if ensure_built():
+            messagebox.showinfo("AgentDock Mini", "처음 실행이라 C 실행기(agentrun, overlap)를 빌드했습니다.")
+    except RunnerError as e:
+        messagebox.showerror("AgentDock Mini", str(e))
+        root.destroy()
+        return
     App(root, db)
+    if default_ai() is None:
+        messagebox.showwarning("AgentDock Mini", NO_AI_MSG.replace("--manager mock --agent mock",
+                                                                   "관리 AI·작업 AI 를 mock 으로 바꾸세요"))
     root.mainloop()
+
+
+def _set_icon(root):
+    icon = MINI_DIR / "assets" / "agentdock.png"
+    try:
+        root.iconphoto(True, tk.PhotoImage(file=str(icon)))
+    except (tk.TclError, OSError):
+        pass  # 아이콘이 없어도 앱은 연다

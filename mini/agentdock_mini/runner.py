@@ -29,6 +29,44 @@ def require_binary(name) -> Path:
     return path
 
 
+def ensure_built():
+    """C 실행기(agentrun, overlap)가 없으면 make 로 빌드한다(앱 첫 실행용). 실패하면 RunnerError."""
+    if all(bin_path(n).is_file() for n in ("agentrun", "overlap")):
+        return False
+    if os.environ.get("AGENTDOCK_MINI_BIN"):
+        raise RunnerError(f"{bin_path('agentrun')} 파일이 없습니다(AGENTDOCK_MINI_BIN 폴더).")
+    if not (shutil.which("make") and shutil.which("gcc")):
+        raise RunnerError("C 실행기를 빌드할 gcc·make 가 없습니다. sudo apt install build-essential 후 다시 여세요.")
+    proc = subprocess.run(["make", "-C", str(MINI_DIR), "all"], capture_output=True, text=True,
+                          encoding="utf-8", errors="replace")
+    if proc.returncode != 0:
+        tail = (proc.stderr or proc.stdout).strip()[-600:]
+        raise RunnerError(f"C 실행기 빌드에 실패했습니다:\n{tail}")
+    return True
+
+
+REAL_AIS = ("claude", "codex")
+
+
+def default_ai():
+    """auto·task add·GUI 의 기본 AI. 실제 AI 를 우선한다.
+
+    AGENTDOCK_DEFAULT_AI(claude|codex|mock)가 있으면 그것, 없으면 설치된 claude → codex 순서.
+    둘 다 없으면 None(부르는 쪽이 설치 안내를 보여 준다). mock 은 직접 고르거나 환경 변수로만 쓴다.
+    """
+    env = os.environ.get("AGENTDOCK_DEFAULT_AI")
+    if env in REAL_AIS + ("mock",):
+        return env
+    for name in REAL_AIS:
+        if shutil.which(name):
+            return name
+    return None
+
+
+NO_AI_MSG = ("claude 나 codex CLI 가 설치돼 있지 않습니다. 둘 중 하나를 설치하고 로그인한 뒤 다시 실행하세요. "
+             "(AI 없이 시연만 하려면 --manager mock --agent mock)")
+
+
 def build_command(agent, text):
     """작업 종류별 실행 명령(인자 배열)을 만든다."""
     if agent == "claude":
@@ -38,7 +76,9 @@ def build_command(agent, text):
     if agent == "codex":
         if not shutil.which("codex"):
             raise RunnerError("codex CLI 가 설치돼 있지 않습니다. mock 에이전트로 시연할 수 있습니다.")
-        return ["codex", "exec", text]
+        # 작업자는 worktree 안의 파일을 고쳐야 하므로 쓰기 가능한 샌드박스를 명시한다
+        # (설정에 따라 exec 기본값이 read-only 이면 파일을 고치지 못한다).
+        return ["codex", "exec", "--sandbox", "workspace-write", text]
     if agent == "shell":
         try:
             cmd = shlex.split(text)

@@ -41,6 +41,7 @@ class TempEnvTestCase(unittest.TestCase):
         self._old_env = os.environ.copy()
         os.environ["AGENTDOCK_MINI_HOME"] = str(self.tmp / "home")
         os.environ["AGENTDOCK_MOCK_DELAY"] = "0.6"
+        os.environ["AGENTDOCK_DEFAULT_AI"] = "mock"  # 테스트는 실제 AI 를 부르지 않는다
         self.db = Database()
 
     def tearDown(self):

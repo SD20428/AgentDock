@@ -30,7 +30,7 @@ from .db import (AGENTS, DEFAULT_TIMEOUT, RUN_STATUS_LABELS, STATUS_LABELS, Data
                  task_label)
 from .gui_logic import pipeline_event_lines
 from .overlap import check_project
-from .runner import RunnerError
+from .runner import NO_AI_MSG, RunnerError, default_ai
 from .scheduler import Scheduler, cancel_task
 
 
@@ -76,8 +76,11 @@ def cmd_project_list(db, a):
 
 def cmd_task_add(db, a):
     project = need_project(db, a.project)
-    tid = db.add_task(project["id"], a.title, a.agent, a.input, timeout=a.timeout)
-    print(f"작업을 추가했습니다: {task_label(tid)} ({a.agent}) {a.title}")
+    agent = a.agent or default_ai()
+    if agent is None:
+        raise ActionError(NO_AI_MSG.replace("--manager mock --agent mock", "--agent mock"))
+    tid = db.add_task(project["id"], a.title, agent, a.input, timeout=a.timeout)
+    print(f"작업을 추가했습니다: {task_label(tid)} ({agent}) {a.title}")
 
 
 def cmd_task_list(db, a):
@@ -196,8 +199,13 @@ def cmd_auto(db, a):
             for line in pipeline_event_lines(kind, data):
                 print(line, file=sys.stderr if kind == "needs_user" else sys.stdout, flush=True)
 
+    manager = a.manager or default_ai()
+    agent = a.agent or default_ai()
+    if manager is None or agent is None:
+        raise ActionError(NO_AI_MSG)
+    print(f"* 관리 AI: {manager}, 작업 AI: {agent}", flush=True)
     try:
-        run_id = pipeline.run_goal(db, a.project, a.goal, manager=a.manager, worker_agent=a.agent,
+        run_id = pipeline.run_goal(db, a.project, a.goal, manager=manager, worker_agent=agent,
                                    parallel=a.parallel, max_tasks=a.max_tasks, timeout=a.timeout,
                                    on_event=on_event)
     except pipeline.RunStopped as e:
@@ -262,8 +270,10 @@ def build_parser():
     x = sub.add_parser("auto", help="전체 작업을 관리 AI 로 나눠 실행·검토·병합·정리까지 자동으로")
     x.add_argument("project", help="등록된 프로젝트 이름, 또는 폴더 경로(자동 등록·저장소 준비)")
     x.add_argument("goal", help="전체 작업 내용")
-    x.add_argument("--manager", choices=pipeline.MANAGER_CHOICES, default="mock", help="관리 AI(기본 mock)")
-    x.add_argument("--agent", choices=pipeline.WORKER_CHOICES, default="mock", help="작업 AI(기본 mock)")
+    x.add_argument("--manager", choices=pipeline.MANAGER_CHOICES, default=None,
+                   help="관리 AI(기본: 설치된 claude, 없으면 codex)")
+    x.add_argument("--agent", choices=pipeline.WORKER_CHOICES, default=None,
+                   help="작업 AI(기본: 설치된 claude, 없으면 codex)")
     x.add_argument("--parallel", type=int, default=2, help="동시 실행 한도(기본 2)")
     x.add_argument("--max-tasks", type=int, default=5, help="하위 작업 최대 개수(기본 5)")
     x.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="하위 작업 시간 제한(초, 기본 600)")
@@ -290,7 +300,7 @@ def build_parser():
     x = task.add_parser("add", help="작업 추가")
     x.add_argument("project")
     x.add_argument("title")
-    x.add_argument("--agent", choices=AGENTS, default="mock")
+    x.add_argument("--agent", choices=AGENTS, default=None, help="기본: 설치된 claude, 없으면 codex")
     x.add_argument("--input", required=True, help="프롬프트(AI) 또는 명령(shell)")
     x.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="시간 제한(초, 기본 600)")
     x.set_defaults(func=cmd_task_add)
@@ -324,6 +334,9 @@ def build_parser():
 
 
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if not argv:  # 인자 없이 실행하면(앱 아이콘·agentdock) 화면을 연다
+        argv = ["gui"]
     args = build_parser().parse_args(argv)
     db = Database()
     try:
