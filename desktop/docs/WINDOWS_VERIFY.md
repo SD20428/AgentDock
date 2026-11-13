@@ -1,4 +1,4 @@
-# Windows 실사용 검증 절차 (update_d.md D-02)
+# Windows 실사용 검증 절차 (데스크톱 개선 D-02)
 
 이 환경(WSL, GUI 빌드 불가)에서는 실행하지 못했습니다. Windows 11에서 아래를 수행하고 결과를 TEST_PLAN에 **대상 커밋·OS 빌드·CLI 버전**과 함께 기록하세요. 목업 렌더링·Linux 코어 통과와 구분합니다.
 

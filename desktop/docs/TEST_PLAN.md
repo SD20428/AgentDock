@@ -368,7 +368,7 @@ not recur in 7 further runs (incl. 4 isolated). Not changed — recorded as a po
 
 # Round 7 — Project work: manager AI, delegation, Git (2026-11-07)
 
-Input: [renew.md](renew.md) (latest request). Environment: WSL 2 Linux 6.18, rustc 1.99.1, Node in
+Input: `renew.md` (deleted 2026-11-13) (latest request). Environment: WSL 2 Linux 6.18, rustc 1.99.1, Node in
 `~/.local/node/bin`, git, Claude Code 2.1.319 (`claude`, logged in), codex-cli 0.167.0. The GUI feature
 (`tauri`) cannot be built here (no dbus/webkit dev libraries) — unchanged since round 6.
 
@@ -420,7 +420,7 @@ label). Interactive flows (forms, buttons) were **not** clicked through in a rea
 
 # Round 8 — AI support system connected to the supervisor (2026-11-08)
 
-Input: [renew.md](renew.md) §9 (Supervisor 연동 AI 서포팅 시스템). Environment as round 7 (WSL 2, Claude Code
+Input: `renew.md` (deleted 2026-11-13) §9 (Supervisor 연동 AI 서포팅 시스템). Environment as round 7 (WSL 2, Claude Code
 logged in with claude.ai). The GUI feature (`tauri`) is still not buildable here.
 
 ## Automated

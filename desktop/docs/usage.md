@@ -468,4 +468,4 @@ Supervisor는 연결된 화면이 없고, 실행 중인 세션도 없고, 최근
 - 트레이의 "모두 종료"는 확인 없이 세션을 중지합니다.
 - 제거해도 사용자 데이터와 화면 캐시 폴더는 남습니다([§1](#제거)).
 
-검증 기록은 [result.md](result.md), 기술 문서는 [ARCHITECTURE.md](ARCHITECTURE.md)·[INTEGRATIONS.md](INTEGRATIONS.md)·[SECURITY.md](SECURITY.md)를 참고하세요.
+검증 기록은 [TEST_PLAN.md](TEST_PLAN.md), 기술 문서는 [ARCHITECTURE.md](ARCHITECTURE.md)·[INTEGRATIONS.md](INTEGRATIONS.md)·[SECURITY.md](SECURITY.md)를 참고하세요.

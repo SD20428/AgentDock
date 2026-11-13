@@ -11,9 +11,7 @@
 | [EVENT_SCHEMA.md](EVENT_SCHEMA.md) | 이벤트 계약과 상태 전이 |
 | [INTEGRATIONS.md](INTEGRATIONS.md) | AI CLI·학습 로그·worktree 연동 |
 | [SECURITY.md](SECURITY.md) | 인증·권한·데이터 보호 정책 |
-| [renew.md](renew.md) | 프로젝트 중심 개편과 Supervisor AI 지원 제작 요구사항 |
 | [REMAINING_WORK.md](REMAINING_WORK.md) | 통합된 후속 수정·검증 목록 |
-| [test.md](test.md) | 직접 실행하는 수동·자동 테스트 절차 |
 | [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) | 후보 커밋별 배포 판단 기준과 기록 양식 |
 
 ## 고유 정보가 있어 보존하는 검토·검증 기록
@@ -21,9 +19,11 @@
 | 문서 | 보존 이유 |
 | --- | --- |
 | [TEST_PLAN.md](TEST_PLAN.md) | 라운드별 자동 테스트·실제 AI 실행·미검증 범위 |
-| [result.md](result.md) | TEST_PLAN에 모두 포함되지 않은 Windows GUI·설치·성능 검증 상세 |
 | [REVIEW_STATUS_AND_ACTIONS_2026-11-06.md](REVIEW_STATUS_AND_ACTIONS_2026-11-06.md) | R-01–R-06 결함의 재현·원인·수정 근거. 처리 결과는 §7 참고 |
-| [fetch.md](fetch.md) | Windows↔WSL 실행·훅 연결 경계 검토. 보완 항목은 REMAINING_WORK 참고 |
+
+## 2026-11-13 정리 내역
+
+- 작업 메모성 문서 `renew.md`, `test.md`, `result.md`, `fetch.md`(및 `../update_d.md`) 삭제. 남은 후속 작업은 REMAINING_WORK, 검증 이력은 TEST_PLAN을 사용.
 
 ## 2026-11-08 정리 내역
 
