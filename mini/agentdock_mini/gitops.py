@@ -41,9 +41,10 @@ def git(args, cwd, check=True, identity=False):
 
 
 def has_identity(cwd) -> bool:
-    name = git(["config", "user.name"], cwd, check=False).stdout.strip()
-    email = git(["config", "user.email"], cwd, check=False).stdout.strip()
-    return bool(name and email)
+    """user.name 과 user.email 이 모두 설정돼 있는지(git 호출 한 번으로 확인)."""
+    out = git(["config", "--get-regexp", r"^user\.(name|email)$"], cwd, check=False).stdout
+    keys = {k for k, _, v in (line.partition(" ") for line in out.splitlines()) if v.strip()}
+    return {"user.name", "user.email"} <= keys
 
 
 def is_sensitive(path) -> bool:
@@ -201,13 +202,25 @@ def is_clean(project_path) -> bool:
     return out.strip() == ""
 
 
-def merge_branch(project_path, base_branch, branch, message):
-    """원본 저장소에서 branch 를 --no-ff 로 병합한다. 충돌이면 되돌리고 MergeConflict."""
-    if current_branch(project_path) != base_branch:
+def _check_mergeable(project_path, base_branch):
+    """원본이 기준 브랜치에 있고 커밋하지 않은 변경이 없는지 git status 한 번으로 확인한다."""
+    out = git(["status", "--porcelain=v2", "--branch", "--untracked-files=no"], project_path).stdout
+    head, dirty = None, False
+    for line in out.splitlines():
+        if line.startswith("# branch.head "):
+            head = line[len("# branch.head "):]
+        elif not line.startswith("#"):
+            dirty = True
+    if head != base_branch:
         raise GitError(f"원본 저장소가 기준 브랜치({base_branch})에 있지 않습니다. "
                        f"먼저 git switch {base_branch} 를 실행하세요.")
-    if not is_clean(project_path):
+    if dirty:
         raise GitError("원본 저장소에 커밋하지 않은 변경이 있어 병합하지 않습니다. 먼저 커밋하거나 정리하세요.")
+
+
+def merge_branch(project_path, base_branch, branch, message):
+    """원본 저장소에서 branch 를 --no-ff 로 병합한다. 충돌이면 되돌리고 MergeConflict."""
+    _check_mergeable(project_path, base_branch)
 
     proc = git(["merge", "--no-ff", "-m", message, branch], project_path, check=False, identity=True)
     if proc.returncode == 0:
@@ -270,11 +283,7 @@ def merge_with_resolver(project_path, base_branch, branch, message, resolver) ->
     원본 저장소는 끝나면 언제나 '병합 전 상태' 또는 '정상 병합 커밋 상태' 둘 중 하나다.
     하나라도 해결하지 못하면(또는 resolver 가 예외를 내면) git merge --abort 로 완전히 되돌린다.
     """
-    if current_branch(project_path) != base_branch:
-        raise GitError(f"원본 저장소가 기준 브랜치({base_branch})에 있지 않습니다. "
-                       f"먼저 git switch {base_branch} 를 실행하세요.")
-    if not is_clean(project_path):
-        raise GitError("원본 저장소에 커밋하지 않은 변경이 있어 병합하지 않습니다. 먼저 커밋하거나 정리하세요.")
+    _check_mergeable(project_path, base_branch)
 
     result = {"merged": False, "resolved_files": [], "unresolved_files": []}
     proc = git(["merge", "--no-ff", "--no-commit", "-m", message, branch], project_path,

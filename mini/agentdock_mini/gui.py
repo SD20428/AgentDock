@@ -46,6 +46,8 @@ class App:
         self.projects = []
         self.shown_task = None           # 오른쪽에 보여 주는 작업 ID
         self.shown_seq = 0               # 로그를 어디까지 보여 줬는지
+        self._logs_pending = False       # 이번 큐 처리에서 보여 줄 새 로그가 있는지
+        self._rows = {}                  # 작업 표에 그려 둔 줄(iid → (값, 상태)), 바뀐 줄만 다시 그린다
 
         root.title("AgentDock Mini")
         root.geometry("1200x680")
@@ -201,13 +203,17 @@ class App:
         for iid in self.tree.get_children():
             if iid not in ids:
                 self.tree.delete(iid)
+                self._rows.pop(iid, None)
         for t in tasks:
-            values = task_row(t)
+            row = (task_row(t), t["status"])
             iid = str(t["id"])
+            if self._rows.get(iid) == row and self.tree.exists(iid):
+                continue  # 1초마다 다시 읽어도 바뀌지 않은 줄은 건드리지 않는다
             if self.tree.exists(iid):
-                self.tree.item(iid, values=values, tags=(t["status"],))
+                self.tree.item(iid, values=row[0], tags=(row[1],))
             else:
-                self.tree.insert("", tk.END, iid=iid, values=values, tags=(t["status"],))
+                self.tree.insert("", tk.END, iid=iid, values=row[0], tags=(row[1],))
+            self._rows[iid] = row
         if keep and self.tree.exists(str(keep)):
             self.tree.selection_set(str(keep))
         elif self.shown_task and not self.tree.exists(str(self.shown_task)):
@@ -266,12 +272,13 @@ class App:
 
     def _drain_events(self):
         changed = False
+        self._logs_pending = False
         try:
             while True:
                 kind, task_id, data = self.events.get_nowait()
                 if kind == "log":
                     if task_id == self.shown_task:
-                        self.append_new_logs()
+                        self._logs_pending = True  # 줄마다 DB 를 읽지 않고 큐를 다 비운 뒤 한 번만 읽는다
                 elif kind == "status":
                     changed = True
                     if task_id == self.shown_task and data in FINISHED_STATUSES:
@@ -291,6 +298,8 @@ class App:
                     self.show_diff(self.shown_task)
         except queue.Empty:
             pass
+        if self._logs_pending:
+            self.append_new_logs()
         if changed:
             self.refresh_tasks()
 
@@ -318,7 +327,7 @@ class App:
         """자동 흐름 이벤트를 '전체 작업' 탭에 쓰고, 필요하면 알림 창을 띄운다. 작업 표를 새로 그려야 하면 True."""
         if kind == "log":  # 하위 작업 로그는 작업을 선택하면 로그 탭에서 본다
             if data["task_id"] == self.shown_task:
-                self.append_new_logs()
+                self._logs_pending = True
             return False
         lines = pipeline_event_lines(kind, data)
         if lines:

@@ -122,6 +122,9 @@ class Database:
         self._conn.row_factory = sqlite3.Row
         with self._lock:
             self._conn.execute("PRAGMA journal_mode=WAL")
+            # WAL 에서는 NORMAL 이어도 DB 가 깨지지 않는다(전원이 꺼지면 마지막 몇 줄만 잃을 수 있음).
+            # FULL 은 로그 한 줄마다 fsync 해서 출력이 많은 작업에서 매우 느리다.
+            self._conn.execute("PRAGMA synchronous=NORMAL")
             self._conn.execute("PRAGMA foreign_keys=ON")
             self._conn.executescript(SCHEMA)
             self._migrate()
