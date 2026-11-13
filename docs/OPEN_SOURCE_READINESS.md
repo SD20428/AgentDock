@@ -8,7 +8,7 @@
 
 - 사용자 중심 README, 짧은 참여·보안 안내와 지원을 보장하지 않는 운영 방침.
 - MIT 라이선스 및 desktop/mobile/Rust 메타데이터 적용. 저작권 표기: SD20428 and contributors.
-- 이슈·PR 양식, Dependabot 설정, CI 최소 읽기 권한.
+- 이슈·PR 양식, CI 최소 읽기 권한. (Dependabot 버전 업데이트는 2026-11-13에 껐다)
 - 모바일 웹 테스트·빌드, 공개 파일 사전 검사, Gitleaks 이력 검사를 CI에 추가.
 - 로컬 자격 증명·에이전트 설정·DB·서명키·Android 산출물 제외 규칙.
 - Node 요구사항 통일(.nvmrc·mobile engines 포함), Android 구현 상태, 원격 연결 보안 설명 정리.
