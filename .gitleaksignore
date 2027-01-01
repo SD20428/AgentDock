@@ -1,5 +1,5 @@
 # Reviewed synthetic masking fixtures only; see docs/OPEN_SOURCE_READINESS.md.
-8d320083b08e840fe3fa47cf92e50408e98027cd:src-tauri/src/core/review.rs:generic-api-key:535
-02560fefaa28cbdd6ec9546bdba39249f157e293:src-tauri/tests/library_tests.rs:generic-api-key:278
-72cc511af7386c5721d1886130fc38a2aa39d3d8:src-tauri/src/storage/mod.rs:curl-auth-header:646
-72cc511af7386c5721d1886130fc38a2aa39d3d8:src-tauri/tests/event_integrity_tests.rs:curl-auth-header:74
+bb7fc4e910c1e278f9febb63b8f00670d7a3cdfc:src-tauri/src/core/review.rs:generic-api-key:535
+0e88b0b632aae2969d8555cc2d7c37d4a59776ca:src-tauri/tests/library_tests.rs:generic-api-key:278
+249fab47d6c662e2a63dde0abddd992831dd8709:src-tauri/src/storage/mod.rs:curl-auth-header:646
+249fab47d6c662e2a63dde0abddd992831dd8709:src-tauri/tests/event_integrity_tests.rs:curl-auth-header:74
