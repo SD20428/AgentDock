@@ -2212,12 +2212,12 @@ impl SessionManager {
     /// so double clicks or two windows never start two processes from it.
     pub fn restart_session(&self, id: &str) -> Result<SessionSnapshot, SessionError> {
         let s = self.get(id)?;
-        if !s.ended.load(Ordering::Acquire) || s.killer.lock().unwrap().is_some() {
-            if s.is_managed() {
-                return Err(SessionError::InvalidRequest(
-                    "session is still running".into(),
-                ));
-            }
+        if (!s.ended.load(Ordering::Acquire) || s.killer.lock().unwrap().is_some())
+            && s.is_managed()
+        {
+            return Err(SessionError::InvalidRequest(
+                "session is still running".into(),
+            ));
         }
         if let Some((_, why)) = self.restart_block(&s, None, false) {
             return Err(SessionError::InvalidRequest(why));
