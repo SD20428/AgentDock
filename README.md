@@ -46,7 +46,7 @@ AI 기능은 사용자가 별도로 설치·인증한 Claude Code 또는 Codex C
 
 개인적으로 개발하고 사용하는 프로젝트입니다. 필요한 분은 MIT 라이선스 조건에 따라
 자유롭게 사용·수정·배포할 수 있습니다. 버그와 개선 제안은
-[GitHub Issues](https://github.com/SD20428/AgentManageDock/issues)에 남길 수 있고 PR도 환영합니다.
+[GitHub Issues](https://github.com/SD20428/AgentDock/issues)에 남길 수 있고 PR도 환영합니다.
 응답·수정·병합이나 지속적인 유지보수는 보장하지 않습니다. 별도 고객지원 채널은 운영하지 않습니다.
 
 ## 라이선스

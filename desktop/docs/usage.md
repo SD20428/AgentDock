@@ -30,9 +30,11 @@ AgentDock은 터미널 작업, AI 에이전트(Claude Code, Codex), 모델 학�
 
 ### 설치 파일 받기
 
-설치 파일은 GitHub Actions가 커밋마다 만듭니다.
+[GitHub Releases](https://github.com/SD20428/AgentDock/releases)에서 `AgentDock_0.1.0_x64-setup.exe`를 내려받습니다.
 
-1. https://github.com/SD20428/AgentManageDock/actions 에서 성공(✓)한 최신 실행을 엽니다.
+아직 릴리스에 없는 최신 커밋의 빌드는 GitHub Actions에서 받을 수 있습니다.
+
+1. https://github.com/SD20428/AgentDock/actions 에서 성공(✓)한 최신 실행을 엽니다.
 2. 아래 **Artifacts**에서 `agentdock-windows-<커밋>`을 내려받습니다. GitHub 로그인이 필요하고, 14일 동안 보관됩니다.
 3. 압축을 풀고 `bundle\nsis\AgentDock_0.1.0_x64-setup.exe`를 찾습니다.
 
